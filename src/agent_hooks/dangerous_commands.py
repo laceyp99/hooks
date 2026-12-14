@@ -23,12 +23,18 @@ COMMAND_TOOLS = {
 
 # `rm` is judged by a helper instead of one regex: it must see every flag in the segment
 # (`-rf`, `-r -f`, `--recursive --force`) and compare whole target tokens, so `.venv`
-# or `~/scratch` are not mistaken for `.` or `~`.
+# or `~/scratch` are not mistaken for `.` or `~`. Redirections (`> /dev/null`, `2>log`) are
+# not targets, and PowerShell names (`-Force`, `-Recurse`) are read as words, not letters.
 RM_SEGMENT_PATTERN = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+([^;&|\r\n]*)", re.IGNORECASE)
 ROOT_LIKE_RM_TARGETS = frozenset(
-    {"/", "/*", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/", ".", "./", "./*", "..", "../", "*"}
+    {
+        *("/", "/*", "~", "~/", "~/*"),
+        *("$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/", "${HOME}/*"),
+        *(".", "./", "./*", "..", "../", "../*", "*"),
+    }
 )
 DRIVE_PATH_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
+REDIRECTION_PATTERN = re.compile(r"^(?:\d*|&)(?:>>?|<)(.*)$")
 
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(
@@ -81,15 +87,24 @@ def _is_forceful_recursive_rm(arguments: str) -> bool:
     recursive = force = False
     targets: list[str] = []
     options_ended = False
-    for token in arguments.split():
-        token = token.strip("'\"")
-        if options_ended or not token.startswith("-") or token == "-":
+    tokens = iter(arguments.split())
+    for raw_token in tokens:
+        token = raw_token.strip("'\"")
+        redirection = REDIRECTION_PATTERN.match(token)
+        if redirection:
+            if not redirection.group(1):
+                next(tokens, None)  # the redirect target is the following token
+        elif options_ended or not token.startswith("-") or token == "-":
             targets.append(token)
         elif token == "--":
             options_ended = True
         elif token.startswith("--"):
             recursive = recursive or token.lower() == "--recursive"
             force = force or token.lower() == "--force"
+        elif len(token) > 2 and "recurse".startswith(token[1:].lower()):
+            recursive = True
+        elif len(token) > 2 and "force".startswith(token[1:].lower()):
+            force = True
         else:
             letters = token[1:].lower()
             recursive = recursive or "r" in letters
