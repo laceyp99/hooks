@@ -21,11 +21,16 @@ COMMAND_TOOLS = {
     "run_command",
 }
 
+# `rm` is judged by a helper instead of one regex: it must see every flag in the segment
+# (`-rf`, `-r -f`, `--recursive --force`) and compare whole target tokens, so `.venv`
+# or `~/scratch` are not mistaken for `.` or `~`.
+RM_SEGMENT_PATTERN = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+([^;&|\r\n]*)", re.IGNORECASE)
+ROOT_LIKE_RM_TARGETS = frozenset(
+    {"/", "/*", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/", ".", "./", "./*", "..", "../", "*"}
+)
+DRIVE_PATH_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
+
 DANGEROUS_COMMAND_PATTERNS = (
-    re.compile(
-        r"(^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+-[A-Za-z]*[rf][A-Za-z]*\s+(?:--\s+)?(?:/|~|\$HOME|\.|\.\.)",
-        re.IGNORECASE,
-    ),
     re.compile(
         r"(^|[;&|\r\n])\s*rmdir\s+/s\s+/q\s+(?:[A-Za-z]:\\|\\\\|%USERPROFILE%|%HOMEPATH%)",
         re.IGNORECASE,
@@ -63,11 +68,45 @@ def _normalize_command(value: str) -> str:
     return "\n".join(" ".join(line.split()) for line in value.strip().splitlines())
 
 
+def _is_root_like_rm_target(target: str) -> bool:
+    return (
+        target in ROOT_LIKE_RM_TARGETS
+        or target.startswith("/")
+        or bool(DRIVE_PATH_PATTERN.match(target))
+    )
+
+
+def _is_forceful_recursive_rm(arguments: str) -> bool:
+    """Return True for an `rm` argument list with recursive and force flags and a root-like or absolute target."""
+    recursive = force = False
+    targets: list[str] = []
+    options_ended = False
+    for token in arguments.split():
+        token = token.strip("'\"")
+        if options_ended or not token.startswith("-") or token == "-":
+            targets.append(token)
+        elif token == "--":
+            options_ended = True
+        elif token.startswith("--"):
+            recursive = recursive or token.lower() == "--recursive"
+            force = force or token.lower() == "--force"
+        else:
+            letters = token[1:].lower()
+            recursive = recursive or "r" in letters
+            force = force or "f" in letters
+    return recursive and force and any(_is_root_like_rm_target(target) for target in targets)
+
+
 def _matches_dangerous_command(value: str) -> bool:
     normalized = _normalize_command(value)
     if not normalized:
         return False
 
+    if any(
+        _is_forceful_recursive_rm(match.group(1))
+        for match in RM_SEGMENT_PATTERN.finditer(normalized)
+    ):
+        return True
     return any(pattern.search(normalized) for pattern in DANGEROUS_COMMAND_PATTERNS)
 
 

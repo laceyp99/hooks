@@ -99,7 +99,7 @@ Mutating operations against `.git/` are denied: refs, objects, hooks, worktrees,
 
 A small set of high-signal destructive patterns is denied:
 
-- forceful recursive deletes aimed at root-like locations
+- `rm` with both recursive and force flags (`-rf`, `-r -f`, `--recursive --force`) aimed at a root-like target (`/`, `~`, `$HOME`, `.`, `..`, `*`) or any absolute path; relative paths such as `build` or `.venv` are allowed
 - destructive raw-device writes and filesystem formatting
 - network-to-shell execution such as `curl ... | bash`
 - broad recursive permission or ownership changes (`chmod -R`, `chown -R`)
