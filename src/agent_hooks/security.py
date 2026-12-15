@@ -14,6 +14,8 @@ from agent_hooks.common import (
     COMMAND_FIELD_NAMES,
     FILE_TARGET_FIELD_NAMES,
     INTERPRETER_COMMANDS,
+    Segment,
+    command_readings,
     command_words,
     first_matching_string,
     iter_command_strings,
@@ -190,7 +192,12 @@ PROTECTED_GIT_MUTATION_RE = re.compile(
 # ``Set-Content`` and the like take only content from it.
 PIPED_PATH_MUTATION_RE = re.compile(r"(?:rm|del|(?:Remove|Move|Rename)-Item)\b", re.IGNORECASE)
 
-DIRECTORY_CHANGE_COMMANDS = frozenset({"cd", "chdir", "pushd", "push-location", "set-location"})
+DIRECTORY_CHANGE_COMMANDS = frozenset(
+    {"cd", "chdir", "popd", "pop-location", "pushd", "push-location", "set-location"}
+)
+# A target that does not depend on the current directory: rooted, home, a drive, or a variable.
+ABSOLUTE_TARGET_RE = re.compile(r"[\\/~$%]|[A-Za-z]:")
+REDIRECT_WORD_RE = re.compile(r"\d*[<>]|&>")
 
 
 # Content-search tools. They return file contents, so a search aimed at a protected file reads
@@ -751,24 +758,60 @@ def _names_git_path(text: str) -> bool:
     return first_matching_string(text, _matches_protected_git_path) is not None
 
 
+def _directory_after_change(words: list[str], directory: str) -> str:
+    """Return where a ``cd`` leads, as written: a relative target is joined to ``directory``.
+
+    An empty string means the starting directory or one that cannot be told, as after ``cd -``.
+    """
+    parts: list[str] = []
+    for word in words[1:]:
+        if REDIRECT_WORD_RE.match(word):
+            break
+        if not word.startswith("-") and word.lower() != "/d":
+            parts.append(word)
+
+    target = " ".join(parts).replace('"', "").replace("'", "").replace("\\", "/")
+    return _join_directory(directory, target) if target else ""
+
+
+def _join_directory(directory: str, target: str) -> str:
+    if not directory or ABSOLUTE_TARGET_RE.match(target):
+        return target
+    return f"{directory}/{target}"
+
+
 def _matches_protected_git_mutation_command(value: str) -> bool:
     """Return True when a command in ``value`` writes to a ``.git`` path.
 
     Only the command that writes is judged, so naming ``.git`` elsewhere on the line is fine. It
     can also reach ``.git`` without naming it, through paths piped in or an earlier ``cd``.
     """
-    inside_git = False
-    for segment in split_command(value):
-        if any(_names_git_path(target.strip("\"'")) for target in segment.redirect_targets):
-            return True
+    return any(_reading_mutates_git(reading) for reading in command_readings(value))
+
+
+def _reading_mutates_git(segments: tuple[Segment, ...]) -> bool:
+    # The directory each subshell level has changed to. A level's entry ends with the subshell.
+    directories: dict[int, str] = {}
+    for segment in segments:
+        directories = {
+            level: path for level, path in directories.items() if level <= segment.subshell
+        }
+        directory = directories[max(directories)] if directories else ""
+
+        for target in segment.redirect_targets:
+            if _names_git_path(_join_directory(directory, target.strip("\"'"))):
+                return True
 
         words = command_words(segment.text)
-        if words and normalize_program(words[0]) in DIRECTORY_CHANGE_COMMANDS:
-            inside_git = _names_git_path(segment.text)
+        program = normalize_program(words[0]) if words else ""
+        if program in DIRECTORY_CHANGE_COMMANDS:
+            directories[segment.subshell] = _directory_after_change(words, directory)
             continue
 
         text = strip_command_prefix(segment.text)
-        if PROTECTED_GIT_MUTATION_RE.match(text) and (inside_git or _names_git_path(text)):
+        if PROTECTED_GIT_MUTATION_RE.match(text) and (
+            _matches_protected_git_path(directory) or _names_git_path(text)
+        ):
             return True
         if PIPED_PATH_MUTATION_RE.match(text) and _names_git_path(segment.upstream):
             return True
