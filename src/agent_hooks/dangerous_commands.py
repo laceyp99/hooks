@@ -5,14 +5,12 @@ from fnmatch import fnmatchcase
 from typing import Any
 
 from agent_hooks.common import (
-    command_words,
+    Segment,
+    command_readings,
     emit_response,
     iter_command_strings,
     load_stdin_payload,
-    normalize_program,
     normalize_tool_name,
-    split_command,
-    strip_command_prefix,
 )
 from agent_hooks.security import _matches_protected_git_mutation_command
 
@@ -32,6 +30,7 @@ COMMAND_TOOLS = {
 RM_PATTERN = re.compile(r"rm\s+(.*)", re.IGNORECASE | re.DOTALL)
 # PowerShell's `*>$null` is matched by name because bash reads `*>file` as the target `*`.
 REDIRECTION_PATTERN = re.compile(r"(?<!\S)\*>+\s*\$null|(?:(?<!\S)\d+|&)?[<>]+[&|]?\s*\S*")
+COMMENT_PATTERN = re.compile(r"(?<!\S)#.*", re.DOTALL)
 # Only real `rm` options are read as letters, so the `r` in PowerShell's `-ErrorAction` is not.
 RM_SHORT_FLAGS_PATTERN = re.compile(r"-[dfiprvwx]+", re.IGNORECASE)
 HOME = r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)"
@@ -43,7 +42,7 @@ ROOT_LIKE_PATTERN = re.compile(
 # Denied only with force, so a deliberate `rm -r ~/scratch` still works.
 ABSOLUTE_PATTERN = re.compile(rf"/|\\\\|(?:{HOME}|[A-Z]:)[\\/]", re.IGNORECASE)
 
-# Each is matched at the start of one command, after `split_command` has taken the line apart.
+# Each is matched at the start of one command, after `command_readings` has taken the line apart.
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(
         r"rmdir\s+/s\s+/q\s+(?:[A-Za-z]:\\|\\\\|%USERPROFILE%|%HOMEPATH%)",
@@ -63,7 +62,7 @@ DANGEROUS_COMMAND_PATTERNS = (
 
 # `curl ... | bash` is dangerous only as a whole pipeline, so it is judged by what comes earlier.
 DOWNLOAD_PATTERN = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
-PIPED_SHELLS = frozenset({"bash", "sh", "zsh", "pwsh", "powershell"})
+PIPED_SHELL_PATTERN = re.compile(r"(?:bash|sh|zsh|pwsh|powershell)\b", re.IGNORECASE)
 
 
 def _should_check(tool_name: str) -> bool:
@@ -84,7 +83,8 @@ def _is_dangerous_rm(arguments: str) -> bool:
     """Return True for recursive deletes of root-like targets, or forced ones of absolute paths."""
     recursive = force = options_ended = False
     targets: list[str] = []
-    for raw_token in REDIRECTION_PATTERN.sub(" ", arguments).split():
+    arguments = REDIRECTION_PATTERN.sub(" ", COMMENT_PATTERN.sub("", arguments))
+    for raw_token in arguments.split():
         # Drop quotes (`"$HOME"/*`) and the end of a subshell or substitution (`~)`).
         token = raw_token.replace('"', "").replace("'", "").rstrip(")`")
         flag = token.lower()
@@ -105,19 +105,26 @@ def _is_dangerous_rm(arguments: str) -> bool:
     )
 
 
+def _is_dangerous_segment(segment: Segment) -> bool:
+    rm = RM_PATTERN.match(segment.command)
+    if rm and _is_dangerous_rm(rm.group(1)):
+        return True
+    if any(pattern.match(segment.command) for pattern in DANGEROUS_COMMAND_PATTERNS):
+        return True
+    return bool(
+        DOWNLOAD_PATTERN.search(segment.upstream)
+        and (
+            PIPED_SHELL_PATTERN.match(segment.command) or PIPED_SHELL_PATTERN.match(segment.program)
+        )
+    )
+
+
 def _matches_dangerous_command(value: str) -> bool:
-    for segment in split_command(value):
-        text = strip_command_prefix(segment.text)
-        rm = RM_PATTERN.match(text)
-        if rm and _is_dangerous_rm(rm.group(1)):
-            return True
-        if any(pattern.match(text) for pattern in DANGEROUS_COMMAND_PATTERNS):
-            return True
-        if DOWNLOAD_PATTERN.search(segment.upstream):
-            words = command_words(text)
-            if words and normalize_program(words[0]) in PIPED_SHELLS:
-                return True
-    return False
+    return any(
+        _is_dangerous_segment(segment)
+        for reading in command_readings(value)
+        for segment in reading.segments
+    )
 
 
 def _is_blocked_command(value: str) -> bool:

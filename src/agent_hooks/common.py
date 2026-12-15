@@ -5,7 +5,6 @@ import re
 import sys
 from collections.abc import Callable, Iterator
 from functools import lru_cache
-from itertools import pairwise
 from pathlib import PurePath
 from typing import Any, NamedTuple
 
@@ -281,10 +280,20 @@ INTERPRETER_COMMANDS = frozenset(
     }
 )
 
-# Programs that hand quoted text to a shell without naming one. Launchers such as ``sudo -u`` or
-# ``xargs`` need no entry, because the interpreter they start is on the command line.
-COMMAND_WRAPPERS = frozenset(
-    {"eval", "iex", "invoke-expression", "ssh", "su", "trap", "watch", "wsl"}
+# Commands that only search for, print, or record their quoted arguments. Quoted text is trusted to
+# be data for these alone; any other program might run it, so there it is checked as code.
+TEXT_COMMAND_RE = re.compile(
+    r"""(?:
+        rg | grep | egrep | fgrep | findstr | select-string | sls
+        | echo | printf | write-output | write-host
+        | git\s+(?:-C\s+\S+\s+)?(?:commit|grep|log|tag)
+        | gh\s+(?:pr|issue|release)
+        # Filters, which pass text along a pipeline without running or storing it.
+        | cat | cut | head | jq | sort | tail | tr | uniq | wc
+        | convertto-json | measure-object | out-host | out-null | out-string
+        | select-object | sort-object
+    )(?=\s|$)""",
+    re.IGNORECASE | re.VERBOSE,
 )
 
 # What can sit in front of the program name: a keyword, ``sudo``, or an assignment. A value that
@@ -301,31 +310,147 @@ COMMAND_PREFIX_RE = re.compile(
     )\s*""",
     re.IGNORECASE | re.VERBOSE,
 )
+ASSIGNMENT_WORD_RE = re.compile(r"\w+=")
+SUDO_PREFIX_RE = re.compile(r"\s*(?:sudo\s+)?", re.IGNORECASE)
 FIRST_WORD_RE = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
 
+PLAIN_SEPARATOR_RE = re.compile(r"\|\||&&|\|&|;|\n|(?<!>)\||(?<![<>])&(?!>)")
+LINE_CONTINUATION_RE = re.compile(r"(?:(?<=\s)\\|`)\n")
 HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(\\|['\"]?)([\w.-]+)['\"]?")
 ANSI_C_QUOTE_RE = re.compile(r"'(?:\\.|[^'\\])*'", re.DOTALL)
-REDIRECT_TARGET_RE = re.compile(r"\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+# A redirect and the file it writes. ``2>&1`` and ``2>&-`` name a stream, so they do not match.
+REDIRECT_RE = re.compile(
+    r""">(?:>|\||&(?![\d-]))?\s*(
+        (?:"[^"]*"|'[^']*'|\$\([^()]*\)|[^\s;&|<>"'])+
+        | [^\s;&|<>]+                            # a quote cut in half by the plain split
+    )""",
+    re.VERBOSE,
+)
+# The output of a whole loop or ``if`` goes to a pipe or file, as in ``done | bash``.
+COMPOUND_OUTPUT_RE = re.compile(r"\b(?:done|fi|esac)\b[^;\n]*[|>]")
+NULL_DEVICES = frozenset({"/dev/null", "$null", "nul"})
 # A double-quoted string that opens like a Windows path. Its backslashes are separators, so the
 # last one in ``"C:\dir\"`` does not escape the closing quote.
 WINDOWS_PATH_START_RE = re.compile(r"[A-Za-z]:\\|\\\\|\.{1,2}\\|\$\w+:\w+\\")
-# What follows ``"build\"`` when the quote closes the string, as PowerShell reads it.
-COMMAND_END_RE = re.compile(r"[ \t]*(?:[;&|)\n]|\Z)|[ \t]+\}")
-QUOTED_TEXT_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
 
 
 class Segment(NamedTuple):
     """One command a shell would run."""
 
-    # The source text, including any nested ``( )``, ``{ }``, or ``$( )``. Comments, line
-    # continuations, and heredoc bodies are blanked out.
+    # The source text, including any nested ``( )``, ``{ }``, or ``$( )``.
     text: str
-    # Files that ``>`` or ``>>`` write to, quotes included.
+    # The text from the program name on, without keywords, ``sudo``, or assignments. The plain
+    # split drops only ``sudo``: it also sees prose, such as a heredoc commit message, where a
+    # line that starts with "If" or "Time" is not a command.
+    command: str
+    # The words of ``command``, program first.
+    words: tuple[str, ...]
+    # Files that ``>`` or ``>>`` write to, without quotes. The null device is left out.
     redirect_targets: tuple[str, ...]
     # Everything earlier in the same pipeline, so ``curl x | bash`` can be judged as a whole.
     upstream: str
-    # How many subshells enclose it, because a ``cd`` inside ``( )`` ends with the subshell.
-    subshell: int
+
+    @property
+    def program(self) -> str:
+        return normalize_program(self.words[0]) if self.words else ""
+
+
+class Reading(NamedTuple):
+    """The commands found by one way of reading a command line."""
+
+    segments: tuple[Segment, ...]
+    # True for the split that ignores nesting and, unless it is known to be data, quoting.
+    plain: bool
+
+
+def normalize_program(token: str) -> str:
+    """Return a program token lowercased, without quotes, directory, or ``.exe``."""
+    stripped = token.strip("\"'")
+    if not stripped:
+        return ""
+    return PurePath(stripped.replace("\\", "/")).name.lower().removesuffix(".exe")
+
+
+def _split_nested_words(text: str) -> tuple[str, list[str]]:
+    """Return a segment's text from its program on, and its words."""
+    position = 0
+    while match := COMMAND_PREFIX_RE.match(text, position):
+        position = match.end()
+    command = text[position:].strip()
+    # A quoted first word is kept in one piece, so ``'cat .env'`` does not run ``cat``.
+    first = FIRST_WORD_RE.match(command)
+    words = [first.group(), *command[first.end() :].split()] if first else []
+    while words and not normalize_program(words[0]):
+        words.pop(0)
+    return command, words
+
+
+def _split_plain_words(text: str) -> tuple[str, list[str]]:
+    """Do the same for text whose quotes may be cut in half, so they are not relied on."""
+    words = text.split()
+    while words and (
+        ASSIGNMENT_WORD_RE.match(words[0]) or normalize_program(words[0]) in ("", "sudo")
+    ):
+        words.pop(0)
+    return SUDO_PREFIX_RE.sub("", text, count=1).strip(), words
+
+
+def _make_segment(text: str, targets: Iterator[str], upstream: str, *, plain: bool) -> Segment:
+    command, words = _split_plain_words(text) if plain else _split_nested_words(text)
+    files = (target.strip("\"'") for target in targets)
+    return Segment(
+        text.strip(),
+        command,
+        tuple(words),
+        tuple(file for file in files if file.lower() not in NULL_DEVICES),
+        upstream,
+    )
+
+
+@lru_cache(maxsize=32)
+def command_readings(command: str) -> tuple[Reading, ...]:
+    """Read a command line as the commands a shell would run. A rule should judge every reading.
+
+    Which shell runs the command, and which programs run their arguments, is often unknown. So the
+    line is always split plainly at separators, with quoted text hidden only where it is known to
+    be data. The nested readings add the commands inside ``( )``, ``{ }``, ``$( )``, backticks, and
+    keyword bodies. They can only find more, so a mistake in them does not hide a plain command.
+    """
+    command = command.replace("\r\n", "\n").replace("\r", "\n")
+    nested = _NestedScan(command)
+    readings = [Reading(tuple(nested.segments), plain=False)]
+    if "`" in command:
+        # A backtick substitutes in bash but escapes in PowerShell.
+        readings.append(Reading(tuple(_NestedScan(command, powershell=True).segments), plain=False))
+
+    chars = list(command)
+    for start, end in nested.data_spans:
+        chars[start:end] = "_" * (end - start)
+    visible = "".join(chars)
+    readings.append(Reading(tuple(_split_plainly(visible)), plain=True))
+    joined = LINE_CONTINUATION_RE.sub("  ", visible)
+    if joined != visible:
+        readings.append(Reading(tuple(_split_plainly(joined)), plain=True))
+    return tuple(readings)
+
+
+def _split_plainly(text: str) -> Iterator[Segment]:
+    """Split at separators alone, as if there were no quotes or nesting."""
+    pipeline_start = start = 0
+    while start <= len(text):
+        separator = PLAIN_SEPARATOR_RE.search(text, start)
+        end, following = separator.span() if separator else (len(text), len(text) + 1)
+        piece = text[start:end]
+        if piece.strip():
+            targets = (match.group(1) for match in REDIRECT_RE.finditer(piece))
+            yield _make_segment(piece, targets, text[pipeline_start:start], plain=True)
+
+        kind = separator.group() if separator else ""
+        # A line that ends in ``|`` carries its pipeline on to the next one.
+        carries_on = kind == "\n" and not piece.strip() and start > pipeline_start
+        if kind not in ("|", "|&") and not carries_on:
+            pipeline_start = following
+        start = following
 
 
 class _Frame:
@@ -338,272 +463,248 @@ class _Frame:
         self.quoted = quoted
         # Pipeline text inherited from the enclosing command.
         self.inherited = inherited
-        # True for ``$(`` and ``${``, which can sit in the middle of a word.
-        self.expansion = False
-        # Whether the open pipeline has a command yet, and whether one of them runs text.
-        self.in_pipeline = self.runs_text = False
         self.redirects: list[int] = []
+        # Whether the open pipeline has a command yet, whether all of them only handle text, and
+        # where its quoted strings are.
+        self.in_pipeline = False
+        self.only_text = True
+        self.strings: list[tuple[int, int]] = []
 
 
-def normalize_program(token: str) -> str:
-    """Return a program token lowercased, without quotes, directory, or ``.exe``."""
-    stripped = token.strip("\"'")
-    if not stripped:
-        return ""
-    return PurePath(stripped.replace("\\", "/")).name.lower().removesuffix(".exe")
+class _NestedScan:
+    """Find every command in a command line, nested ones included.
 
-
-def strip_command_prefix(text: str) -> str:
-    """Drop the keywords, ``sudo``, and assignments in front of a segment's program."""
-    position = 0
-    while match := COMMAND_PREFIX_RE.match(text, position):
-        position = match.end()
-    return text[position:].strip()
-
-
-def command_words(text: str) -> list[str]:
-    """Return a segment's words, program first. A quoted first word is kept in one piece."""
-    stripped = strip_command_prefix(text)
-    match = FIRST_WORD_RE.match(stripped)
-    if match is None:
-        return []
-    words = [match.group(), *stripped[match.end() :].split()]
-    while words and not normalize_program(words[0]):
-        words.pop(0)
-    return words
-
-
-def _runs_text(text: str) -> bool:
-    """Return True when a segment may run its quoted text or standard input as code."""
-    words = command_words(text)
-    program = normalize_program(words[0]) if words else ""
-    if program in INTERPRETER_COMMANDS or program in COMMAND_WRAPPERS:
-        return True
-
-    # ``sudo -u root bash -c "..."``: an interpreter and its option, behind any launcher.
-    words = QUOTED_TEXT_RE.sub(" '' ", text).split()
-    return any(
-        normalize_program(word) in INTERPRETER_COMMANDS and option.lower().startswith(("-", "/c"))
-        for word, option in pairwise(words)
-    )
-
-
-def split_command(command: str) -> tuple[Segment, ...]:
-    """Split a command line into every command a shell would run, under every reading of it."""
-    return tuple(segment for reading in command_readings(command) for segment in reading)
-
-
-@lru_cache(maxsize=32)
-def command_readings(command: str) -> tuple[tuple[Segment, ...], ...]:
-    """Split a command line into the commands a shell would run, nested ones included.
-
-    Quoted text is data, except for ``$(...)`` in double quotes, which still runs. The payload
-    does not say which shell will run the command, and bash and PowerShell disagree on two things:
-    a backtick substitutes in one and escapes in the other, and ``"build\\"`` is a whole string
-    only in PowerShell. A command with either is split both ways, giving two readings.
-
-    Two kinds of text are split at separators only, without regard to quotes: heredoc bodies, and
-    pipelines that run an interpreter or wrapper, whose quoted text is often code.
+    Quoted text is data, except for ``$(...)`` in double quotes, which still runs. Open constructs
+    are kept on an explicit stack, so deep nesting cannot exhaust Python's own.
     """
-    command = command.replace("\r\n", "\n").replace("\r", "\n")
-    readings = [tuple(_scan(command, powershell=False))]
-    if "`" in command or '\\"' in command:
-        readings.append(tuple(_scan(command, powershell=True)))
-    return tuple(readings)
 
+    def __init__(self, command: str, *, powershell: bool = False, quoted: bool = False) -> None:
+        self.command = command
+        self.powershell = powershell
+        # The source with comments, line continuations, and heredoc bodies blanked out.
+        self.chars = list(command)
+        self.segments: list[Segment] = []
+        # Quoted text that is certain to be data: see ``TEXT_COMMAND_RE``.
+        self.data_spans: list[tuple[int, int]] = []
+        # Where shells start to disagree about quoting. Nothing after it is certain.
+        self.uncertain_from = len(command)
+        self.frames = [_Frame(closer="", start=0, quoted=quoted)]
+        self.heredocs: list[re.Match[str]] = []
+        if COMPOUND_OUTPUT_RE.search(command):
+            self._doubt(0)
+        self._scan()
+        self.data_spans = [span for span in self.data_spans if span[1] <= self.uncertain_from]
 
-def _scan(
-    command: str,
-    *,
-    powershell: bool,
-    plain: bool = False,
-    quoted: bool = False,
-    subshell: int = 0,
-) -> list[Segment]:
-    """Scan ``command`` once. ``plain`` ignores quotes and nesting; ``quoted`` starts in a string.
+    def _text(self, start: int, end: int) -> str:
+        return "".join(self.chars[start:end])
 
-    Open constructs are kept on an explicit stack, so deep nesting cannot exhaust Python's own.
-    """
-    chars = list(command)
-    segments: list[Segment] = []
-    frames = [_Frame(closer="", start=0, quoted=quoted)]
-    heredocs: list[re.Match[str]] = []
-    expansion_end = -1
+    def _blank(self, start: int, end: int) -> None:
+        self.chars[start:end] = " " * (end - start)
 
-    def subshell_depth() -> int:
-        return subshell + sum(frame.closer in (")", "`") for frame in frames)
+    def _doubt(self, index: int) -> None:
+        self.uncertain_from = min(self.uncertain_from, index)
 
-    def split_plainly(text: str) -> None:
-        segments.extend(_scan(text, powershell=True, plain=True, subshell=subshell_depth()))
+    def _open(self, closer: str, start: int, *, quoted: bool = False) -> None:
+        parent = self.frames[-1]
+        inherited = parent.inherited + self._text(parent.pipeline_start, parent.segment_start)
+        self.frames.append(_Frame(closer, start, quoted=quoted, inherited=inherited))
 
-    def blank(start: int, end: int) -> None:
-        chars[start:end] = " " * (end - start)
-
-    def end_segment(end: int, next_start: int, *, piped: bool = False) -> None:
-        frame = frames[-1]
-        text = "".join(chars[frame.segment_start : end])
+    def _end_segment(self, end: int, next_start: int, *, piped: bool = False) -> None:
+        frame = self.frames[-1]
+        text = self._text(frame.segment_start, end)
         if text.strip():
-            targets = (
-                REDIRECT_TARGET_RE.match(text, offset - frame.segment_start)
-                for offset in frame.redirects
-            )
-            upstream = "".join(chars[frame.pipeline_start : frame.segment_start])
-            segments.append(
-                Segment(
-                    text.strip(),
-                    tuple(target.group(1) for target in targets if target),
-                    frame.inherited + upstream,
-                    subshell_depth(),
-                )
-            )
+            matches = [
+                REDIRECT_RE.match(text, offset - frame.segment_start) for offset in frame.redirects
+            ]
+            upstream = frame.inherited + self._text(frame.pipeline_start, frame.segment_start)
+            targets = (match.group(1) for match in matches if match)
+            segment = _make_segment(text, targets, upstream, plain=False)
+            self.segments.append(segment)
             frame.in_pipeline = True
-            frame.runs_text = frame.runs_text or _runs_text(text)
+            # Text that is stored in a file, or sent to ``>(bash)``, may be run from there.
+            stored = segment.redirect_targets or ">(" in text
+            if stored or not TEXT_COMMAND_RE.match(segment.command):
+                frame.only_text = False
 
         frame.segment_start = next_start
         frame.redirects = []
         if piped:
             return
 
-        if frame.runs_text and not plain:
-            split_plainly("".join(chars[frame.pipeline_start : end]))
+        # Inside another command, such as ``eval "$(echo '...')"``, the text may still be run.
+        if frame.only_text and len(self.frames) == 1:
+            self.data_spans += frame.strings
         frame.pipeline_start = next_start
-        frame.in_pipeline = frame.runs_text = False
+        frame.in_pipeline = False
+        frame.only_text = True
+        frame.strings = []
 
-    def open_frame(closer: str, start: int, *, quoted: bool = False) -> None:
-        parent = frames[-1]
-        inherited = parent.inherited + "".join(chars[parent.pipeline_start : parent.segment_start])
-        frames.append(_Frame(closer, start, quoted=quoted, inherited=inherited))
-
-    def skip_heredoc_bodies(newline: int) -> int:
-        """Split the bodies that start after ``newline`` and return where scanning resumes."""
+    def _skip_heredoc_bodies(self, newline: int) -> int:
+        """Blank the bodies that start after ``newline`` and return where scanning resumes."""
         position = newline
-        for heredoc in heredocs:
+        for heredoc in self.heredocs:
             indent = r"\t*" if heredoc.group(1) else ""
             terminator = re.compile(rf"^{indent}{re.escape(heredoc.group(3))}$", re.MULTILINE)
-            match = terminator.search(command, position + 1)
+            match = terminator.search(self.command, position + 1)
             if match is None:
+                self._doubt(newline)
                 continue
-            body = command[position + 1 : match.start()]
-            split_plainly(body)
             if not heredoc.group(2):
-                segments.extend(
-                    _scan(body, powershell=powershell, quoted=True, subshell=subshell_depth())
-                )
-            blank(position, match.end())
+                # An unquoted delimiter leaves ``$(...)`` in the body running, as in a string.
+                body = self.command[position + 1 : match.start()]
+                scan = _NestedScan(body, powershell=self.powershell, quoted=True)
+                self.segments += scan.segments
+            self._blank(position, match.end())
             position = match.end()
-        heredocs.clear()
+        self.heredocs = []
         return position
 
-    index = 0
-    while index < len(chars):
-        frame = frames[-1]
-        char = chars[index]
-        following = command[index + 1 : index + 2]
-        after_space = index == 0 or chars[index - 1].isspace()
+    def _scan(self) -> None:
+        index = 0
+        while index < len(self.command):
+            frame = self.frames[-1]
+            if frame.closer and self.command.startswith(frame.closer, index):
+                index = self._close(index)
+            elif self.command.startswith("$(", index):
+                self._open(")", index + 2)
+                index += 2
+            elif self.command[index] == "`":
+                index = self._read_backtick(index)
+            elif frame.quoted:
+                index = self._read_quoted(index)
+            else:
+                index = self._read_code(index)
 
-        if frame.closer and command.startswith(frame.closer, index):
-            if not frame.quoted:
-                end_segment(index, index)
-            frames.pop()
-            index += len(frame.closer)
-            if frame.expansion:
-                expansion_end = index
-        elif not plain and char == "$" and following == "(":
-            open_frame(")", index + 2)
-            frames[-1].expansion = True
-            index += 2
-        elif not plain and char == "`" and not powershell:
-            open_frame("`", index + 1)
-            index += 1
-        elif frame.quoted:
-            # A backslash before ``"`` may instead end a path, and then it escapes nothing.
-            ends_path = (
-                powershell and following == '"' and COMMAND_END_RE.match(command, index + 2)
-            ) or WINDOWS_PATH_START_RE.match(command, frame.start)
-            index += 2 if char == "`" or (char == "\\" and not ends_path) else 1
-        elif following == "\n" and (char == "`" or (char == "\\" and after_space)):
-            blank(index, index + 2)
-            index += 2
-        elif (
-            char == "#"
-            and (after_space or chars[index - 1] in ";&|(){}")
-            and index != expansion_end  # ``${a}#b`` is one word
-        ):
+        while self.frames:
+            frame = self.frames[-1]
+            if frame.quoted:
+                self._doubt(frame.start)
+            else:
+                self._end_segment(len(self.command), len(self.command))
+            self.frames.pop()
+
+    def _close(self, index: int) -> int:
+        frame = self.frames[-1]
+        if not frame.quoted:
+            self._end_segment(index, index)
+        self.frames.pop()
+        if frame.closer in ('"', '\n"@'):
+            self._add_string(frame.start, index)
+        return index + len(frame.closer)
+
+    def _add_string(self, start: int, end: int) -> None:
+        # The plain split must still see a substitution, because it runs.
+        if "$(" not in self.command[start:end]:
+            self.frames[-1].strings.append((start, end))
+
+    def _read_backtick(self, index: int) -> int:
+        self._doubt(index)
+        if not self.powershell:
+            self._open("`", index + 1)
+            return index + 1
+        if self.command.startswith("\n", index + 1) and not self.frames[-1].quoted:
+            self._blank(index, index + 2)
+        return index + 2
+
+    def _read_quoted(self, index: int) -> int:
+        if self.command[index] != "\\":
+            return index + 1
+        if self.command.startswith('"', index + 1):
+            self._doubt(index)
+        in_path = WINDOWS_PATH_START_RE.match(self.command, self.frames[-1].start)
+        return index + (1 if in_path else 2)
+
+    def _read_code(self, index: int) -> int:
+        command = self.command
+        char = command[index]
+        following = command[index + 1 : index + 2]
+        after_space = index == 0 or self.chars[index - 1].isspace()
+
+        if char == "\\":
+            if following and following in "\n;&|(){}'\"":
+                self._doubt(index)  # an escape in bash, but not in PowerShell
+            if following == "\n" and after_space:
+                self._blank(index, index + 2)
+                return index + 2
+            if following and following in "'\"":
+                return index + 2
+            # A backslash is also a path separator, so it escapes only where a path cannot end.
+            return index + (2 if after_space or following == "\\" else 1)
+
+        if char == "#" and (after_space or command[index - 1] in ";&|({"):
             end = command.find("\n", index)
             end = len(command) if end == -1 else end
-            blank(index, end)
-            index = end
-        elif char == ">":
-            index += 2 if following and following in ">&|" else 1
-            # ``2>&1`` and ``2>&-`` name a stream, not a file.
-            if following != "&" or command[index : index + 1] not in set("0123456789-"):
-                frame.redirects.append(index)
-        elif (char == "&" and following == ">") or (char == "<" and following == "&"):
-            index += 1 if char == "&" else 2
-        elif char == "\n":
-            resume = skip_heredoc_bodies(index) if heredocs else index
+            self._blank(index, end)
+            return end
+
+        if char == ">":
+            self.frames[-1].redirects.append(index)
+            return index + (2 if following and following in ">&|" else 1)
+
+        if (char == "&" and following == ">") or (char == "<" and following == "&"):
+            return index + (1 if char == "&" else 2)
+
+        if char == "\n":
+            resume = self._skip_heredoc_bodies(index) if self.heredocs else index
             # A line that ends in ``|`` carries its pipeline on to the next one.
-            blank_line = not "".join(chars[frame.segment_start : index]).strip()
-            end_segment(index, resume + 1, piped=frame.in_pipeline and blank_line)
-            index = resume + 1
-        elif char in ";&|":
+            frame = self.frames[-1]
+            blank_line = not self._text(frame.segment_start, index).strip()
+            self._end_segment(index, resume + 1, piped=frame.in_pipeline and blank_line)
+            return resume + 1
+
+        if char in ";&|":
             width = 2 if following == char or (char == "|" and following == "&") else 1
-            end_segment(index, index + width, piped=char == "|" and following != "|")
-            index += width
-        elif plain:
-            index += 1
-        elif char == "\\":
-            # A backslash is also a path separator, so it escapes only where a path cannot end.
-            index += 2 if after_space or (following and following in "'\"\\") else 1
-        elif char == "`":
-            index += 2
-        elif char == "'":
-            end = _single_quote_end(command, index)
-            index = index + 1 if end is None else end
-        elif char == '"':
+            piped = char == "|" and following != "|"
+            self._end_segment(index, index + width, piped=piped)
+            return index + width
+
+        if char == "'":
+            return self._read_single_quoted(index)
+
+        if char == '"':
             here_string = command[max(index - 1, 0) : index + 2] == '@"\n'
-            open_frame('\n"@' if here_string else '"', index + 1, quoted=True)
-            index += 1
-        elif char == "$" and following == "{":
-            open_frame("}", index + 2, quoted=True)
-            frames[-1].expansion = True
-            index += 2
-        elif char in "({":
-            open_frame(")" if char == "(" else "}", index + 1)
-            index += 1
-        elif char in ")}":
+            self._open('\n"@' if here_string else '"', index + 1, quoted=True)
+            return index + 1
+
+        if command.startswith("${", index):
+            self._open("}", index + 2, quoted=True)
+            return index + 2
+
+        if char in "({":
+            self._open(")" if char == "(" else "}", index + 1)
+            return index + 1
+
+        if char in ")}":
             # Unbalanced, as in a ``case`` pattern: a new command follows.
-            end_segment(index, index + 1)
-            index += 1
-        elif command.startswith("<<<", index):
-            index += 3
-        elif heredoc := HEREDOC_RE.match(command, index):
-            heredocs.append(heredoc)
-            index = heredoc.end()
-        else:
-            index += 1
+            self._end_segment(index, index + 1)
+            return index + 1
 
-    while frames:
-        frame = frames[-1]
-        if not frame.quoted:
-            end_segment(len(chars), len(chars))
-        elif frame.closer:
-            # The quote never closes, so it may not be a quote at all.
-            split_plainly(command[frame.start :])
-        frames.pop()
+        if command.startswith("<<<", index):
+            return index + 3
 
-    return segments
+        if command.startswith("<#", index):
+            self._doubt(index)  # a PowerShell block comment, which may hold a stray quote
 
+        heredoc = HEREDOC_RE.match(command, index)
+        if heredoc:
+            self.heredocs.append(heredoc)
+            return heredoc.end()
+        return index + 1
 
-def _single_quote_end(command: str, index: int) -> int | None:
-    """Return where the text quoted by the ``'`` at ``index`` ends, or None if it never does."""
-    previous = command[index - 1 : index] if index else ""
-    if previous == "@" and command.startswith("'\n", index):
-        # A PowerShell here-string ends only at ``'@`` on a line of its own.
-        end = command.find("\n'@", index + 1)
-        return None if end == -1 else end + 3
-    if previous == "$":
-        match = ANSI_C_QUOTE_RE.match(command, index)
-        return match.end() if match else None
-    end = command.find("'", index + 1)
-    return None if end == -1 else end + 1
+    def _read_single_quoted(self, index: int) -> int:
+        command = self.command
+        previous = command[index - 1 : index] if index else ""
+        if previous == "$":
+            self._doubt(index)
+            match = ANSI_C_QUOTE_RE.match(command, index)
+            return match.end() if match else index + 1
+
+        # A PowerShell here-string ends only at ``'@`` at the start of a line.
+        here_string = previous == "@" and command.startswith("'\n", index)
+        closer = "\n'@" if here_string else "'"
+        end = command.find(closer, index + 1)
+        if end == -1:
+            self._doubt(index)
+            return index + 1
+        self._add_string(index + 1, end)
+        return end + len(closer)

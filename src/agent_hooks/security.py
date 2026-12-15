@@ -5,7 +5,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from fnmatch import fnmatchcase
 from pathlib import PurePath
 from typing import Any
@@ -14,9 +14,9 @@ from agent_hooks.common import (
     COMMAND_FIELD_NAMES,
     FILE_TARGET_FIELD_NAMES,
     INTERPRETER_COMMANDS,
+    Reading,
     Segment,
     command_readings,
-    command_words,
     first_matching_string,
     iter_command_strings,
     iter_field_strings,
@@ -24,8 +24,6 @@ from agent_hooks.common import (
     load_stdin_payload,
     normalize_program,
     normalize_tool_name,
-    split_command,
-    strip_command_prefix,
 )
 
 PROTECTED_ENV_EXACT_NAMES = {
@@ -190,14 +188,30 @@ PROTECTED_GIT_MUTATION_RE = re.compile(
 
 # These take the files to change from the pipeline, as in ``Get-ChildItem .git | Remove-Item``.
 # ``Set-Content`` and the like take only content from it.
-PIPED_PATH_MUTATION_RE = re.compile(r"(?:rm|del|(?:Remove|Move|Rename)-Item)\b", re.IGNORECASE)
+PIPED_PATH_MUTATION_RE = re.compile(r"(?:rm|del|(?:Remove|Move|Rename|Copy)-Item)\b", re.IGNORECASE)
+
+# These write somewhere only when redirected.
+REDIRECTED_WRITE_RE = re.compile(r"(?:echo|printf|type|cat)\b", re.IGNORECASE)
+
+# Commands that can name a ``.git`` path without giving a later command a way to reach it. Anything
+# else, such as ``cd .git`` or ``$p = '.git/config'``, might, so a write on the same line is denied.
+GIT_PATH_READER_RE = re.compile(
+    r"""\s*(?:(?:if|elif|while|until|then|else|do|sudo|!)\s+)*(?:
+        \[\[? | test | test-path | ls | dir | gci | get-childitem | get-item | stat | file | tree | du
+        | cat | gc | get-content | head | tail | less | wc | sort | sort-object
+        | rg | grep | select-string | sls | echo | printf | write-output | write-host | git
+        | convertto-json | select-object | measure-object | out-null | out-string
+        # These store what is piped to them. Their own target is judged separately.
+        | set-content | add-content | out-file | tee | tee-object
+    )(?=\s|$)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+SUBSTITUTION_RE = re.compile(r"[$<]\(|`")
 
 DIRECTORY_CHANGE_COMMANDS = frozenset(
-    {"cd", "chdir", "popd", "pop-location", "pushd", "push-location", "set-location"}
+    {"cd", "chdir", "pushd", "push-location", "set-location", "sl"}
 )
-# A target that does not depend on the current directory: rooted, home, a drive, or a variable.
-ABSOLUTE_TARGET_RE = re.compile(r"[\\/~$%]|[A-Za-z]:")
-REDIRECT_WORD_RE = re.compile(r"\d*[<>]|&>")
 
 
 # Content-search tools. They return file contents, so a search aimed at a protected file reads
@@ -672,7 +686,7 @@ def _find_protected_git_path(value: Any, cwd: str | None = None, tool_name: str 
     return None
 
 
-def _git_subcommand(words: list[str]) -> str:
+def _git_subcommand(words: Sequence[str]) -> str:
     """Return the subcommand in ``git [global options] <subcommand> ...``.
 
     Global options have to be stepped over, and the ones taking a separate value take the word
@@ -690,12 +704,8 @@ def _git_subcommand(words: list[str]) -> str:
     return ""
 
 
-def _segment_accesses_files(segment: str) -> bool:
-    words = command_words(segment)
-    if not words:
-        return False
-
-    program = normalize_program(words[0])
+def _segment_accesses_files(segment: Segment) -> bool:
+    program = segment.program
 
     if program in INTERPRETER_COMMANDS:
         # An interpreter's argument is another command line this hook does not parse. Reading the
@@ -703,9 +713,14 @@ def _segment_accesses_files(segment: str) -> bool:
         return True
 
     if program == "git":
-        return _git_subcommand(words) in GIT_ACCESS_SUBCOMMANDS
+        return _git_subcommand(segment.words) in GIT_ACCESS_SUBCOMMANDS
 
     return program in ENV_ACCESS_COMMANDS
+
+
+def _iter_segments(command: str) -> Iterator[Segment]:
+    for reading in command_readings(command):
+        yield from reading.segments
 
 
 def _find_env_access_in_command(command: str) -> str | None:
@@ -715,15 +730,15 @@ def _find_env_access_in_command(command: str) -> str | None:
     segment only touches its redirect targets, so ``echo ".env" >> .gitignore`` is an ordinary
     append and ``echo x >> .env`` is not.
     """
-    for segment in split_command(command):
-        if _segment_accesses_files(segment.text):
+    for segment in _iter_segments(command):
+        if _segment_accesses_files(segment):
             # Report the token, not the whole segment, so the deny reason names the file.
             for token in iter_string_tokens(segment.text):
                 if _matches_env_path(token):
                     return token
 
         for target in segment.redirect_targets:
-            match = first_matching_string(target.strip("\"'"), _matches_env_path)
+            match = first_matching_string(target, _matches_env_path)
             if match:
                 return match
 
@@ -758,64 +773,53 @@ def _names_git_path(text: str) -> bool:
     return first_matching_string(text, _matches_protected_git_path) is not None
 
 
-def _directory_after_change(words: list[str], directory: str) -> str:
-    """Return where a ``cd`` leads, as written: a relative target is joined to ``directory``.
-
-    An empty string means the starting directory or one that cannot be told, as after ``cd -``.
-    """
-    parts: list[str] = []
-    for word in words[1:]:
-        if REDIRECT_WORD_RE.match(word):
-            break
-        if not word.startswith("-") and word.lower() != "/d":
-            parts.append(word)
-
-    target = " ".join(parts).replace('"', "").replace("'", "").replace("\\", "/")
-    return _join_directory(directory, target) if target else ""
-
-
-def _join_directory(directory: str, target: str) -> str:
-    if not directory or ABSOLUTE_TARGET_RE.match(target):
-        return target
-    return f"{directory}/{target}"
-
-
 def _matches_protected_git_mutation_command(value: str) -> bool:
-    """Return True when a command in ``value`` writes to a ``.git`` path.
+    """Return True when a command in ``value`` may write to a ``.git`` path."""
+    return any(
+        _plain_reading_mutates_git(reading)
+        if reading.plain
+        else _nested_reading_mutates_git(reading)
+        for reading in command_readings(value)
+    )
 
-    Only the command that writes is judged, so naming ``.git`` elsewhere on the line is fine. It
-    can also reach ``.git`` without naming it, through paths piped in or an earlier ``cd``.
-    """
-    return any(_reading_mutates_git(reading) for reading in command_readings(value))
+
+def _segment_mutates_git(segment: Segment) -> bool:
+    """Return True when one command names the ``.git`` path it writes to, or is piped it."""
+    if any(_names_git_path(target) for target in segment.redirect_targets):
+        return True
+    if PROTECTED_GIT_MUTATION_RE.match(segment.command) and _names_git_path(segment.command):
+        return True
+    return bool(PIPED_PATH_MUTATION_RE.match(segment.command) and _names_git_path(segment.upstream))
 
 
-def _reading_mutates_git(segments: tuple[Segment, ...]) -> bool:
-    # The directory each subshell level has changed to. A level's entry ends with the subshell.
-    directories: dict[int, str] = {}
-    for segment in segments:
-        directories = {
-            level: path for level, path in directories.items() if level <= segment.subshell
-        }
-        directory = directories[max(directories)] if directories else ""
-
-        for target in segment.redirect_targets:
-            if _names_git_path(_join_directory(directory, target.strip("\"'"))):
-                return True
-
-        words = command_words(segment.text)
-        program = normalize_program(words[0]) if words else ""
-        if program in DIRECTORY_CHANGE_COMMANDS:
-            directories[segment.subshell] = _directory_after_change(words, directory)
-            continue
-
-        text = strip_command_prefix(segment.text)
-        if PROTECTED_GIT_MUTATION_RE.match(text) and (
-            _matches_protected_git_path(directory) or _names_git_path(text)
+def _plain_reading_mutates_git(reading: Reading) -> bool:
+    """Deny a write on a line that names ``.git``, unless only known readers name it."""
+    writes = reachable = False
+    for segment in reading.segments:
+        if _segment_mutates_git(segment):
+            return True
+        if PROTECTED_GIT_MUTATION_RE.match(segment.command) or (
+            segment.redirect_targets and REDIRECTED_WRITE_RE.match(segment.command)
         ):
-            return True
-        if PIPED_PATH_MUTATION_RE.match(text) and _names_git_path(segment.upstream):
-            return True
+            writes = True
+        only_reads = GIT_PATH_READER_RE.match(segment.text) and not SUBSTITUTION_RE.search(
+            segment.text
+        )
+        if not only_reads and (_names_git_path(segment.text) or _names_git_path(segment.upstream)):
+            reachable = True
+    return writes and reachable
 
+
+def _nested_reading_mutates_git(reading: Reading) -> bool:
+    """Deny a write, at any depth, that names ``.git`` or follows a ``cd`` into it."""
+    inside_git = False
+    for segment in reading.segments:
+        if _segment_mutates_git(segment):
+            return True
+        if segment.program in DIRECTORY_CHANGE_COMMANDS and _names_git_path(segment.text):
+            inside_git = True
+        elif inside_git and PROTECTED_GIT_MUTATION_RE.match(segment.command):
+            return True
     return False
 
 
