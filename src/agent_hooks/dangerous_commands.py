@@ -27,13 +27,14 @@ COMMAND_TOOLS = {
 # mistaken for `.`.
 RM_SEGMENT_PATTERN = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+([^;&|\r\n]*)", re.IGNORECASE)
 # The operand is optional because `2>&1` is cut at `&` by the segment pattern.
-REDIRECTION_PATTERN = re.compile(r"(?:(?<!\S)\d+)?[<>]+\s*\S*")
+# PowerShell's `*>$null` is matched by name because bash reads `*>file` as the target `*`.
+REDIRECTION_PATTERN = re.compile(r"(?<!\S)\*>+\s*\$null|(?:(?<!\S)\d+)?[<>]+\s*\S*")
 # Only real `rm` options are read as letters, so the `r` in PowerShell's `-ErrorAction` is not.
 RM_SHORT_FLAGS_PATTERN = re.compile(r"-[dfiprvwx]+", re.IGNORECASE)
 HOME = r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)"
 # Denied for any recursive delete: `rm -r` does not prompt without a terminal.
 ROOT_LIKE_PATTERN = re.compile(
-    rf"(?:{HOME}|\.\.?|[A-Z]:)(?:[\\/]\*?)?|/\*?|\*",
+    rf"(?:{HOME}|\.\.?|[A-Z]:|\*)(?:[\\/](?:\*[\\/]?)?)?|/(?:\*/?)?",
     re.IGNORECASE,
 )
 # Denied only with force, so a deliberate `rm -r ~/scratch` still works.
@@ -81,7 +82,8 @@ def _is_root_like_rm_target(target: str) -> bool:
     if ROOT_LIKE_PATTERN.fullmatch(target):
         return True
     # Dot globs such as `.*` and `.git*` expand to the repository's `.git` directory.
-    name = target.lower().replace("\\", "/").removeprefix("./").rstrip("/")
+    # Bash also accepts `[^.]` for `[!.]`, which fnmatch does not.
+    name = target.lower().replace("\\", "/").removeprefix("./").rstrip("/").replace("[^", "[!")
     return name.startswith(".") and fnmatchcase(".git", name)
 
 
