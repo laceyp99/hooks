@@ -139,7 +139,7 @@ A repo opts in via any of:
 | PostToolUse | `Edit`, `MultiEdit`, `Write`, `NotebookEdit` |
 | Stop | every stop |
 
-Those are Claude Code's tool names. Every harness is matched against the same sets, case-insensitively, so OpenCode's lowercase `bash`, `edit`, `write`, `read`, and `apply_patch` land on the same rules; `glob` returns only paths and is not checked. Argument field names are matched the same way, which is why OpenCode's camelCase `filePath` is recognized alongside Claude Code's `file_path`. `apply_patch` sends its patch in `patchText`; the patch is recognized by its opening `*** Begin Patch` marker rather than by the field name, so only its file headers are inspected, as with Codex.
+Those are Claude Code's tool names. Codex runs PreToolUse on every tool and PostToolUse only on `apply_patch`, its edit tool. Every harness is matched against the same sets, case-insensitively, so OpenCode's lowercase `bash`, `edit`, `write`, `read`, and `apply_patch` land on the same rules; `glob` returns only paths and is not checked. Argument field names are matched the same way, which is why OpenCode's camelCase `filePath` is recognized alongside Claude Code's `file_path`. `apply_patch` sends its patch in `patchText`; the patch is recognized by its opening `*** Begin Patch` marker rather than by the field name, so only its file headers are inspected, as with Codex.
 
 ### Interpreter selection
 

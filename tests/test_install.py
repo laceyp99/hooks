@@ -228,6 +228,9 @@ def test_migrates_a_legacy_codex_install_and_drops_the_emptied_container(legacy_
     assert pre_tool[0]["matcher"] == ".*"
     assert pre_tool[0]["hooks"] == [template["hooks"]["PreToolUse"][0]["hooks"][0], USER_HOOK]
 
+    # The cleaner only acts on edits, so an old install that ran it on every call is narrowed.
+    assert [container["matcher"] for container in config["hooks"]["PostToolUse"]] == ["apply_patch"]
+
     for event in ("PostToolUse", "Stop"):
         assert _all_hooks(config, event) == template["hooks"][event][0]["hooks"], event
 
