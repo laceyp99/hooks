@@ -25,7 +25,12 @@ COMMAND_TOOLS = {
 # `rm` is judged by a helper instead of one regex: it must see every flag in the segment
 # (`-rf`, `-r -f`, `--recursive --force`) and compare whole targets, so `.venv` is not
 # mistaken for `.`.
-RM_SEGMENT_PATTERN = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+([^;&|\r\n]*)", re.IGNORECASE)
+# Arguments run past a line continuation (` \` in bash, a backtick in PowerShell) and stop at
+# a comment.
+RM_SEGMENT_PATTERN = re.compile(
+    r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+((?:(?<=\s)[\\`]\n|(?<=\S)#|[^;&|\r\n#])*)",
+    re.IGNORECASE,
+)
 # The operand is optional because `2>&1` is cut at `&` by the segment pattern.
 # PowerShell's `*>$null` is matched by name because bash reads `*>file` as the target `*`.
 REDIRECTION_PATTERN = re.compile(r"(?<!\S)\*>+\s*\$null|(?:(?<!\S)\d+)?[<>]+\s*\S*")
@@ -34,11 +39,11 @@ RM_SHORT_FLAGS_PATTERN = re.compile(r"-[dfiprvwx]+", re.IGNORECASE)
 HOME = r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)"
 # Denied for any recursive delete: `rm -r` does not prompt without a terminal.
 ROOT_LIKE_PATTERN = re.compile(
-    rf"(?:{HOME}|\.\.?|[A-Z]:|\*)(?:[\\/](?:\*[\\/]?)?)?|/(?:\*/?)?",
+    rf"(?:{HOME}|\.\.?|[A-Z]:|\*+)(?:[\\/](?:\*+[\\/]?)?)?|/(?:\*+/?)?",
     re.IGNORECASE,
 )
 # Denied only with force, so a deliberate `rm -r ~/scratch` still works.
-ABSOLUTE_PATTERN = re.compile(rf"/|(?:{HOME}|[A-Z]:)[\\/]", re.IGNORECASE)
+ABSOLUTE_PATTERN = re.compile(rf"/|\\\\|(?:{HOME}|[A-Z]:)[\\/]", re.IGNORECASE)
 
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(
@@ -92,8 +97,6 @@ def _is_dangerous_rm(arguments: str) -> bool:
     recursive = force = options_ended = False
     targets: list[str] = []
     for raw_token in REDIRECTION_PATTERN.sub(" ", arguments).split():
-        if raw_token.startswith("#"):
-            break  # the rest of the line is a comment
         # Drop quotes (`"$HOME"/*`) and the end of a subshell or substitution (`~)`).
         token = raw_token.replace('"', "").replace("'", "").rstrip(")`")
         flag = token.lower()
