@@ -23,17 +23,21 @@ COMMAND_TOOLS = {
 }
 
 # `rm` is judged by a helper instead of one regex: it must see every flag in the segment
-# (`-rf`, `-r -f`, `--recursive --force`) and compare whole targets, so `.venv` or
-# `~/scratch` are not mistaken for `.` or `~`.
+# (`-rf`, `-r -f`, `--recursive --force`) and compare whole targets, so `.venv` is not
+# mistaken for `.`.
 RM_SEGMENT_PATTERN = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+([^;&|\r\n]*)", re.IGNORECASE)
 # The operand is optional because `2>&1` is cut at `&` by the segment pattern.
 REDIRECTION_PATTERN = re.compile(r"(?:(?<!\S)\d+)?[<>]+\s*\S*")
 # Only real `rm` options are read as letters, so the `r` in PowerShell's `-ErrorAction` is not.
 RM_SHORT_FLAGS_PATTERN = re.compile(r"-[dfiprvwx]+", re.IGNORECASE)
-ROOT_LIKE_OR_ABSOLUTE_PATTERN = re.compile(
-    r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|\.\.?)(?:[\\/]\*?)?|\*|/.*|[A-Z]:[\\/].*",
+HOME = r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)"
+# Denied for any recursive delete: `rm -r` does not prompt without a terminal.
+ROOT_LIKE_PATTERN = re.compile(
+    rf"(?:{HOME}|\.\.?|[A-Z]:)(?:[\\/]\*?)?|/\*?|\*",
     re.IGNORECASE,
 )
+# Denied only with force, so a deliberate `rm -r ~/scratch` still works.
+ABSOLUTE_PATTERN = re.compile(rf"/|(?:{HOME}|[A-Z]:)[\\/]", re.IGNORECASE)
 
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(
@@ -73,16 +77,16 @@ def _normalize_command(value: str) -> str:
     return "\n".join(" ".join(line.split()) for line in value.strip().splitlines())
 
 
-def _is_protected_rm_target(target: str) -> bool:
-    if ROOT_LIKE_OR_ABSOLUTE_PATTERN.fullmatch(target):
+def _is_root_like_rm_target(target: str) -> bool:
+    if ROOT_LIKE_PATTERN.fullmatch(target):
         return True
     # Dot globs such as `.*` and `.git*` expand to the repository's `.git` directory.
     name = target.lower().replace("\\", "/").removeprefix("./").rstrip("/")
     return name.startswith(".") and fnmatchcase(".git", name)
 
 
-def _is_forceful_recursive_rm(arguments: str) -> bool:
-    """Return True when `rm` arguments force a recursive delete of a protected target."""
+def _is_dangerous_rm(arguments: str) -> bool:
+    """Return True for recursive deletes of root-like targets, or forced ones of absolute paths."""
     recursive = force = options_ended = False
     targets: list[str] = []
     for raw_token in REDIRECTION_PATTERN.sub(" ", arguments).split():
@@ -102,7 +106,10 @@ def _is_forceful_recursive_rm(arguments: str) -> bool:
         elif RM_SHORT_FLAGS_PATTERN.fullmatch(flag):
             recursive = recursive or "r" in flag
             force = force or "f" in flag
-    return recursive and force and any(_is_protected_rm_target(target) for target in targets)
+    return recursive and any(
+        _is_root_like_rm_target(target) or (force and ABSOLUTE_PATTERN.match(target))
+        for target in targets
+    )
 
 
 def _matches_dangerous_command(value: str) -> bool:
@@ -110,10 +117,7 @@ def _matches_dangerous_command(value: str) -> bool:
     if not normalized:
         return False
 
-    if any(
-        _is_forceful_recursive_rm(match.group(1))
-        for match in RM_SEGMENT_PATTERN.finditer(normalized)
-    ):
+    if any(_is_dangerous_rm(match.group(1)) for match in RM_SEGMENT_PATTERN.finditer(normalized)):
         return True
     return any(pattern.search(normalized) for pattern in DANGEROUS_COMMAND_PATTERNS)
 
