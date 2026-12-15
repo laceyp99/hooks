@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from fnmatch import fnmatchcase
 from typing import Any
 
 from agent_hooks.common import (
@@ -22,19 +23,17 @@ COMMAND_TOOLS = {
 }
 
 # `rm` is judged by a helper instead of one regex: it must see every flag in the segment
-# (`-rf`, `-r -f`, `--recursive --force`) and compare whole target tokens, so `.venv`
-# or `~/scratch` are not mistaken for `.` or `~`. Redirections (`> /dev/null`, `2>log`) are
-# not targets, and PowerShell names (`-Force`, `-Recurse`) are read as words, not letters.
+# (`-rf`, `-r -f`, `--recursive --force`) and compare whole targets, so `.venv` or
+# `~/scratch` are not mistaken for `.` or `~`.
 RM_SEGMENT_PATTERN = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+([^;&|\r\n]*)", re.IGNORECASE)
-ROOT_LIKE_RM_TARGETS = frozenset(
-    {
-        *("/", "/*", "~", "~/", "~/*"),
-        *("$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/", "${HOME}/*"),
-        *(".", "./", "./*", "..", "../", "../*", "*"),
-    }
+# The operand is optional because `2>&1` is cut at `&` by the segment pattern.
+REDIRECTION_PATTERN = re.compile(r"(?:(?<!\S)\d+)?[<>]+\s*\S*")
+# Only real `rm` options are read as letters, so the `r` in PowerShell's `-ErrorAction` is not.
+RM_SHORT_FLAGS_PATTERN = re.compile(r"-[dfiprvwx]+", re.IGNORECASE)
+ROOT_LIKE_OR_ABSOLUTE_PATTERN = re.compile(
+    r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|\.\.?)(?:[\\/]\*?)?|\*|/.*|[A-Z]:[\\/].*",
+    re.IGNORECASE,
 )
-DRIVE_PATH_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
-REDIRECTION_PATTERN = re.compile(r"^(?:\d*|&)(?:>>?|<)(.*)$")
 
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(
@@ -74,42 +73,36 @@ def _normalize_command(value: str) -> str:
     return "\n".join(" ".join(line.split()) for line in value.strip().splitlines())
 
 
-def _is_root_like_rm_target(target: str) -> bool:
-    return (
-        target in ROOT_LIKE_RM_TARGETS
-        or target.startswith("/")
-        or bool(DRIVE_PATH_PATTERN.match(target))
-    )
+def _is_protected_rm_target(target: str) -> bool:
+    if ROOT_LIKE_OR_ABSOLUTE_PATTERN.fullmatch(target):
+        return True
+    # Dot globs such as `.*` and `.git*` expand to the repository's `.git` directory.
+    name = target.lower().replace("\\", "/").removeprefix("./").rstrip("/")
+    return name.startswith(".") and fnmatchcase(".git", name)
 
 
 def _is_forceful_recursive_rm(arguments: str) -> bool:
-    """Return True for an `rm` argument list with recursive and force flags and a root-like or absolute target."""
-    recursive = force = False
+    """Return True when `rm` arguments force a recursive delete of a protected target."""
+    recursive = force = options_ended = False
     targets: list[str] = []
-    options_ended = False
-    tokens = iter(arguments.split())
-    for raw_token in tokens:
-        token = raw_token.strip("'\"")
-        redirection = REDIRECTION_PATTERN.match(token)
-        if redirection:
-            if not redirection.group(1):
-                next(tokens, None)  # the redirect target is the following token
-        elif options_ended or not token.startswith("-") or token == "-":
+    for raw_token in REDIRECTION_PATTERN.sub(" ", arguments).split():
+        if raw_token.startswith("#"):
+            break  # the rest of the line is a comment
+        # Drop quotes (`"$HOME"/*`) and the end of a subshell or substitution (`~)`).
+        token = raw_token.replace('"', "").replace("'", "").rstrip(")`")
+        flag = token.lower()
+        if options_ended or flag == "-" or not flag.startswith("-"):
             targets.append(token)
-        elif token == "--":
+        elif flag == "--":
             options_ended = True
-        elif token.startswith("--"):
-            recursive = recursive or token.lower() == "--recursive"
-            force = force or token.lower() == "--force"
-        elif len(token) > 2 and "recurse".startswith(token[1:].lower()):
+        elif flag == "--recursive" or "-recurse".startswith(flag):
             recursive = True
-        elif len(token) > 2 and "force".startswith(token[1:].lower()):
+        elif flag == "--force" or "-force".startswith(flag):
             force = True
-        else:
-            letters = token[1:].lower()
-            recursive = recursive or "r" in letters
-            force = force or "f" in letters
-    return recursive and force and any(_is_root_like_rm_target(target) for target in targets)
+        elif RM_SHORT_FLAGS_PATTERN.fullmatch(flag):
+            recursive = recursive or "r" in flag
+            force = force or "f" in flag
+    return recursive and force and any(_is_protected_rm_target(target) for target in targets)
 
 
 def _matches_dangerous_command(value: str) -> bool:
