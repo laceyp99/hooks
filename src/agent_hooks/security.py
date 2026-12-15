@@ -13,12 +13,17 @@ from typing import Any
 from agent_hooks.common import (
     COMMAND_FIELD_NAMES,
     FILE_TARGET_FIELD_NAMES,
+    INTERPRETER_COMMANDS,
+    command_words,
     first_matching_string,
     iter_command_strings,
     iter_field_strings,
     iter_string_tokens,
     load_stdin_payload,
+    normalize_program,
     normalize_tool_name,
+    split_command,
+    strip_command_prefix,
 )
 
 PROTECTED_ENV_EXACT_NAMES = {
@@ -147,34 +152,6 @@ ENV_ACCESS_COMMANDS = frozenset(
     }
 )
 
-# Shells and interpreters carry another command line inside an argument this hook cannot parse.
-# Treating them as access verbs keeps `bash -c "cat <file>"` and `python -c "open('<file>')"`
-# denied on the name alone, which is what they did before the access gate existed.
-INTERPRETER_COMMANDS = frozenset(
-    {
-        "bash",
-        "bun",
-        "cmd",
-        "dash",
-        "deno",
-        "fish",
-        "irb",
-        "ksh",
-        "node",
-        "perl",
-        "php",
-        "powershell",
-        "pwsh",
-        "py",
-        "python",
-        "python2",
-        "python3",
-        "ruby",
-        "sh",
-        "zsh",
-    }
-)
-
 # ``git`` alone is not an access verb, or every commit message naming a protected file would be
 # denied. Only these subcommands touch the named file.
 GIT_ACCESS_SUBCOMMANDS = frozenset({"add", "checkout", "mv", "restore", "rm", "stage"})
@@ -193,33 +170,27 @@ GIT_VALUE_FLAGS = frozenset(
     }
 )
 
-# Splits a command line into the segments a shell would run separately.
-COMMAND_SEGMENT_RE = re.compile(r"[;&|\r\n]+")
-
-# The file a redirect writes to is the token right after the operator. Everything else on an
-# ``echo ... >> file`` line is data, so ``echo ".env" >> .gitignore`` writes .gitignore only.
-REDIRECT_TARGET_RE = re.compile(r"\d*>>?\s*([^\s;&|<>]+)")
-
-# Leading ``VAR=value`` assignments and ``sudo`` sit in front of the real program name.
-ENV_ASSIGNMENT_RE = re.compile(r"^\w+=")
-
-PROTECTED_GIT_MUTATION_PATTERNS = (
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+-[A-Za-z]*[rf][A-Za-z]*\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*rmdir\s+/s\s+/q\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*del(?:\s+/[A-Za-z]+)+\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?Remove-Item\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?Move-Item\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?Rename-Item\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?Copy-Item\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?git\s+rm\b", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?git\s+mv\b", re.IGNORECASE),
-    re.compile(
-        r"(^|[;&|\r\n])\s*(?:sudo\s+)?(?:Set-Content|Add-Content|Out-File|Clear-Content|New-Item)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"(^|[;&|\r\n])\s*(?:echo|printf|type|cat)\b.*(?:>{1,2}|>>)", re.IGNORECASE),
-    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?(?:mv|cp|tee|tee-object)\b", re.IGNORECASE),
+# Programs that write, move, or delete a file named on their command line. A command that runs one
+# of these and names a ``.git`` path is denied; a redirect is judged by its target instead.
+PROTECTED_GIT_MUTATION_RE = re.compile(
+    r"""(?:
+        rm\s+-[A-Za-z]*[rf][A-Za-z]*
+        | rmdir\s+/s\s+/q
+        | del(?:\s+/[A-Za-z]+)+
+        | git\s+(?:rm|mv)
+        | (?:Remove|Move|Rename|Copy|New)-Item
+        | (?:Set|Add|Clear)-Content
+        | Out-File
+        | mv | cp | tee | tee-object
+    )\b""",
+    re.IGNORECASE | re.VERBOSE,
 )
+
+# These take the files to change from the pipeline, as in ``Get-ChildItem .git | Remove-Item``.
+# ``Set-Content`` and the like take only content from it.
+PIPED_PATH_MUTATION_RE = re.compile(r"(?:rm|del|(?:Remove|Move|Rename)-Item)\b", re.IGNORECASE)
+
+DIRECTORY_CHANGE_COMMANDS = frozenset({"cd", "chdir", "pushd", "push-location", "set-location"})
 
 
 # Content-search tools. They return file contents, so a search aimed at a protected file reads
@@ -694,47 +665,6 @@ def _find_protected_git_path(value: Any, cwd: str | None = None, tool_name: str 
     return None
 
 
-def _normalize_program_token(token: str) -> str:
-    stripped = token.strip("\"'")
-    if not stripped:
-        return ""
-
-    name = PurePath(stripped.replace("\\", "/")).name.lower()
-    if name.endswith(".exe"):
-        name = name[: -len(".exe")]
-
-    return name
-
-
-def _segment_words(segment: str) -> list[str]:
-    """Return a segment's words with leading ``VAR=value`` assignments and ``sudo`` dropped.
-
-    Stripping the prefixes here rather than in the caller keeps the program and its subcommand
-    adjacent, so ``sudo git add <file>`` reads the same as ``git add <file>``.
-    """
-    words: list[str] = []
-    for token in segment.split():
-        if not words and ENV_ASSIGNMENT_RE.match(token):
-            continue
-
-        normalized = _normalize_program_token(token)
-        if not words and normalized == "sudo":
-            continue
-
-        if not normalized and not words:
-            continue
-
-        words.append(token)
-
-    return words
-
-
-def _segment_program(segment: str) -> str:
-    """Return the program a shell segment runs, lowercased and stripped of path and suffix."""
-    words = _segment_words(segment)
-    return _normalize_program_token(words[0]) if words else ""
-
-
 def _git_subcommand(words: list[str]) -> str:
     """Return the subcommand in ``git [global options] <subcommand> ...``.
 
@@ -745,7 +675,7 @@ def _git_subcommand(words: list[str]) -> str:
     while index < len(words):
         word = words[index]
         if not word.startswith("-"):
-            return _normalize_program_token(word)
+            return normalize_program(word)
 
         takes_value = word in GIT_VALUE_FLAGS
         index += 2 if takes_value else 1
@@ -754,16 +684,14 @@ def _git_subcommand(words: list[str]) -> str:
 
 
 def _segment_accesses_files(segment: str) -> bool:
-    words = _segment_words(segment)
+    words = command_words(segment)
     if not words:
         return False
 
-    program = _normalize_program_token(words[0])
-    if not program:
-        return False
+    program = normalize_program(words[0])
 
     if program in INTERPRETER_COMMANDS:
-        # An interpreter's argument is another command line this hook cannot parse. Reading the
+        # An interpreter's argument is another command line this hook does not parse. Reading the
         # whole segment keeps `bash -c "cat <file>"` denied; narrowing it would open a bypass.
         return True
 
@@ -780,18 +708,14 @@ def _find_env_access_in_command(command: str) -> str | None:
     segment only touches its redirect targets, so ``echo ".env" >> .gitignore`` is an ordinary
     append and ``echo x >> .env`` is not.
     """
-    for segment in COMMAND_SEGMENT_RE.split(command):
-        if not segment.strip():
-            continue
-
-        if _segment_accesses_files(segment):
+    for segment in split_command(command):
+        if _segment_accesses_files(segment.text):
             # Report the token, not the whole segment, so the deny reason names the file.
-            for token in iter_string_tokens(segment):
+            for token in iter_string_tokens(segment.text):
                 if _matches_env_path(token):
                     return token
-            continue
 
-        for target in REDIRECT_TARGET_RE.findall(segment):
+        for target in segment.redirect_targets:
             match = first_matching_string(target.strip("\"'"), _matches_env_path)
             if match:
                 return match
@@ -823,23 +747,40 @@ def _find_env_path_in_shell_payload(value: Any, cwd: str | None = None) -> str |
     return None
 
 
+def _names_git_path(text: str) -> bool:
+    return first_matching_string(text, _matches_protected_git_path) is not None
+
+
 def _matches_protected_git_mutation_command(value: str) -> bool:
-    normalized = value.strip().replace("\\", "/")
-    if not normalized:
-        return False
+    """Return True when a command in ``value`` writes to a ``.git`` path.
 
-    if not first_matching_string(normalized, _matches_protected_git_path):
-        return False
+    Only the command that writes is judged, so naming ``.git`` elsewhere on the line is fine. It
+    can also reach ``.git`` without naming it, through paths piped in or an earlier ``cd``.
+    """
+    inside_git = False
+    for segment in split_command(value):
+        if any(_names_git_path(target.strip("\"'")) for target in segment.redirect_targets):
+            return True
 
-    return any(pattern.search(normalized) for pattern in PROTECTED_GIT_MUTATION_PATTERNS)
+        words = command_words(segment.text)
+        if words and normalize_program(words[0]) in DIRECTORY_CHANGE_COMMANDS:
+            inside_git = _names_git_path(segment.text)
+            continue
+
+        text = strip_command_prefix(segment.text)
+        if PROTECTED_GIT_MUTATION_RE.match(text) and (inside_git or _names_git_path(text)):
+            return True
+        if PIPED_PATH_MUTATION_RE.match(text) and _names_git_path(segment.upstream):
+            return True
+
+    return False
 
 
 def _find_protected_git_mutation_command(value: Any) -> str | None:
     # Only command fields can carry a mutation.
     for item in iter_command_strings(value):
-        match = first_matching_string(item, _matches_protected_git_mutation_command)
-        if match:
-            return match
+        if _matches_protected_git_mutation_command(item):
+            return item
     return None
 
 

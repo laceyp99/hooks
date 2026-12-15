@@ -89,11 +89,16 @@ How the check applies depends on how the tool names its target:
   echo LEAK=1 >> .env              # writes .env
   git add .env
   bash -c "cat .env"
+  if [ -f .env ]; then cat .env; fi
+  $x = Get-Content .env            # PowerShell
+  echo "$(cat .env)"               # $( ) runs even inside double quotes
   ```
+
+Every shell rule, here and below, checks each command on the line, including those inside `{ }`, `( )`, `$( )`, backticks, assignments, and `if`/`for`/`while` bodies. Quoted text is treated as data, so `git commit -m 'explain (cat .env) handling'` is allowed.
 
 ### Git internals
 
-Mutating operations against `.git/` are denied: refs, objects, hooks, worktrees, and control files such as `HEAD`, `index`, and `config`. Reading them is allowed. Ordinary project files — `.gitignore`, `.gitattributes`, anything under `.github/` — are unaffected.
+Mutating operations against `.git/` are denied: refs, objects, hooks, worktrees, and control files such as `HEAD`, `index`, and `config`. Reading them is allowed. In a shell command, only the part that writes is judged, so `Get-ChildItem -Filter .git | Set-Content out.json` is allowed while `Get-ChildItem .git | Remove-Item` and `cd .git && rm -rf hooks` are not. Ordinary project files — `.gitignore`, `.gitattributes`, anything under `.github/` — are unaffected.
 
 ### Dangerous commands
 
@@ -154,7 +159,9 @@ One thing is still taken from the project: **the Ruff executable**, because a pr
 Worth knowing before you rely on these:
 
 - **Commands hidden inside interpreter arguments are not parsed.** `python -c "import shutil; shutil.rmtree('.git')"` and `bash -c "rm -rf /"` are **not** caught by the dangerous-command rules. Tracked in [issue #2](https://github.com/laceyp99/hooks/issues/2). Secret-file and Git-internals rules *do* apply to interpreters, but bluntly: they match anywhere in the command, so `bash -c "echo .env"` is denied even though it is harmless.
-- **Paths built at run time are not seen.** `cat "$(printf '.%s' env)"` and `python -c "open('.e' + 'nv')"` never spell the name out, so no command-text check can catch them. These cases are recorded as expected failures in `tests/test_security_resolution.py`; the reliable fix is keeping the file where the agent's OS account cannot read it.
+- **Text handed to an interpreter, and heredoc bodies, are split without regard to quotes.** They may be code, so each `;`, `&`, `|`, or new line inside them starts a command to check. `bash -c "cd x; rm -rf /"` is therefore caught, and so is a heredoc commit message with a line that starts with `cat .env`. Wrapped commands such as `(cat .env)` are not unpacked there.
+- **Commands run through another program are mostly not recognized.** `xargs cat .env`, `env cat .env`, and `find . -exec rm -rf / \;` start with a program that is not on the rules' lists, so they pass.
+- **Paths built at run time are not seen.** `cat "$(printf '.%s' env)"` and `python -c "open('.e' + 'nv')"` never spell the name out, so no command-text check can catch them. A path held in a variable is missed for the same reason: `$p = '.git/config'; Set-Content $p x` passes. These cases are recorded as expected failures in `tests/test_security_resolution.py`; the reliable fix is keeping the file where the agent's OS account cannot read it.
 - **Hard-link detection is local.** A hard link to a secret is caught only when the secret sits in the same directory as the link or in the working directory.
 - **A broad search glob is allowed even when a secret is under it.** `Grep` is denied for a glob aimed at a secret, such as `**/.env*` or `*.env`, but a glob that also selects ordinary files is treated as a broad search and allowed. `config/*` therefore passes even though `config/.env` is among the files it selects. Naming the file, in `path` or in the glob itself, is what the rule catches.
 - **Bulk staging is not covered.** `git add .`, `git add -A`, and `git commit -a` will happily stage a secret file, because the command never names it. The guard cannot see this without consulting repository state. **Put the file in `.gitignore`** — that is the reliable fix, and a project-level `pre-commit` hook is the right place to enforce it for repos that need it.
