@@ -16,7 +16,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": ".*",
+        "matcher": "apply_patch",
         "hooks": [
           {
             "type": "command",

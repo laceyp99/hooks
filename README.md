@@ -89,11 +89,16 @@ How the check applies depends on how the tool names its target:
   echo LEAK=1 >> .env              # writes .env
   git add .env
   bash -c "cat .env"
+  if [ -f .env ]; then cat .env; fi
+  $x = Get-Content .env            # PowerShell
+  echo "$(cat .env)"               # $( ) runs even inside double quotes
   ```
+
+Every shell rule, here and below, checks each command on the line, including those inside `{ }`, `( )`, `$( )`, backticks, assignments, and `if`/`for`/`while` bodies. Quoted text is treated as data when it goes to a command that only searches for, prints, or records it, such as `rg`, `grep`, `echo`, `git commit`, or `gh pr`, so `rg 'curl x | bash' docs` is allowed. Any other program might run its arguments, so there the quoted text is split and checked as well.
 
 ### Git internals
 
-Mutating operations against `.git/` are denied: refs, objects, hooks, worktrees, and control files such as `HEAD`, `index`, and `config`. Reading them is allowed. Ordinary project files — `.gitignore`, `.gitattributes`, anything under `.github/` — are unaffected.
+Mutating operations against `.git/` are denied: refs, objects, hooks, worktrees, and control files such as `HEAD`, `index`, and `config`. Reading them is allowed. A shell line that names a `.git` path and also runs a command known to write, such as `rm`, `cp`, `Set-Content`, or `echo` with a redirect, is denied, because one may lead to the other: `cd .git && rm -rf hooks`, `Get-ChildItem .git | Remove-Item`, `for f in .git/hooks/*; do rm -f "$f"; done`. Saving a listing as text is allowed, as in `Get-ChildItem -Filter .git -Recurse | ConvertTo-Json | Set-Content out.json`, and so is a write inside a block that only checks for the directory, as in `if [ -d .git ]; then rm -rf build; fi`. Ordinary project files — `.gitignore`, `.gitattributes`, anything under `.github/` — are unaffected.
 
 ### Dangerous commands
 
@@ -139,7 +144,7 @@ A repo opts in via any of:
 | PostToolUse | `Edit`, `MultiEdit`, `Write`, `NotebookEdit` |
 | Stop | every stop |
 
-Those are Claude Code's tool names. Every harness is matched against the same sets, case-insensitively, so OpenCode's lowercase `bash`, `edit`, `write`, `read`, and `apply_patch` land on the same rules; `glob` returns only paths and is not checked. Argument field names are matched the same way, which is why OpenCode's camelCase `filePath` is recognized alongside Claude Code's `file_path`. `apply_patch` sends its patch in `patchText`; the patch is recognized by its opening `*** Begin Patch` marker rather than by the field name, so only its file headers are inspected, as with Codex.
+Those are Claude Code's tool names. Codex runs PreToolUse on every tool and PostToolUse only on `apply_patch`, its edit tool. Every harness is matched against the same sets, case-insensitively, so OpenCode's lowercase `bash`, `edit`, `write`, `read`, and `apply_patch` land on the same rules; `glob` returns only paths and is not checked. Argument field names are matched the same way, which is why OpenCode's camelCase `filePath` is recognized alongside Claude Code's `file_path`. `apply_patch` sends its patch in `patchText`; the patch is recognized by its opening `*** Begin Patch` marker rather than by the field name, so only its file headers are inspected, as with Codex.
 
 ### Interpreter selection
 
@@ -154,6 +159,8 @@ One thing is still taken from the project: **the Ruff executable**, because a pr
 Worth knowing before you rely on these:
 
 - **Commands hidden inside interpreter arguments are not parsed.** `python -c "import shutil; shutil.rmtree('.git')"` and `bash -c "rm -rf /"` are **not** caught by the dangerous-command rules. Tracked in [issue #2](https://github.com/laceyp99/hooks/issues/2). Secret-file and Git-internals rules *do* apply to interpreters, but bluntly: they match anywhere in the command, so `bash -c "echo .env"` is denied even though it is harmless.
+- **When a command is unclear, the rules lean towards denying it.** Heredoc bodies, and quoted text given to a program not known to leave it alone, are split at each `;`, `&`, `|`, and new line, and every piece is checked. `bash -c "cd x; rm -rf /"` is caught this way, but so are some harmless commands: a heredoc commit message with a line that starts with `cat .env`, or `rg -l 'a|format|b' src | xargs wc -l`. Wrapped commands such as `(cat .env)` are not unpacked there. In the same way, `ls .git; rm -rf build` is denied, because the rules do not work out whether the two are related. A secret's name used to leave the file out counts as a use of it, so `cat $(git ls-files | grep -v '.env')` is denied. So is a loop that skips `.git`, such as `find . -not -path './.git/*' | while read -r f; do cp "$f" out/; done`.
+- **Commands run through another program are mostly not recognized.** `xargs cat .env`, `env cat .env`, and `find . -exec rm -rf / \;` start with a program that is not on the rules' lists, so they pass. The same goes for a few rarer wrappers: `foreach ($l in Get-Content .env) { $l }`, `@{ a=Get-Content .env }` without spaces around the `=`, and a `case` pattern with an opening parenthesis, `(a) cat .env ;;`.
 - **Paths built at run time are not seen.** `cat "$(printf '.%s' env)"` and `python -c "open('.e' + 'nv')"` never spell the name out, so no command-text check can catch them. These cases are recorded as expected failures in `tests/test_security_resolution.py`; the reliable fix is keeping the file where the agent's OS account cannot read it.
 - **Hard-link detection is local.** A hard link to a secret is caught only when the secret sits in the same directory as the link or in the working directory.
 - **A broad search glob is allowed even when a secret is under it.** `Grep` is denied for a glob aimed at a secret, such as `**/.env*` or `*.env`, but a glob that also selects ordinary files is treated as a broad search and allowed. `config/*` therefore passes even though `config/.env` is among the files it selects. Naming the file, in `path` or in the glob itself, is what the rule catches.

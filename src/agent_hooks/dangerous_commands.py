@@ -5,10 +5,12 @@ from fnmatch import fnmatchcase
 from typing import Any
 
 from agent_hooks.common import (
+    Segment,
     emit_response,
     iter_command_strings,
     load_stdin_payload,
     normalize_tool_name,
+    read_command,
 )
 from agent_hooks.security import _matches_protected_git_mutation_command
 
@@ -73,6 +75,10 @@ DANGEROUS_COMMAND_PATTERNS = (
     re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?ch(?:mod|own)\s+-R\b", re.IGNORECASE),
 )
 
+# For a pipeline the pattern above does not reach, such as ``curl ... | tee x | (bash)``.
+DOWNLOAD_PATTERN = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
+PIPED_SHELLS = frozenset({"bash", "sh", "zsh", "pwsh", "powershell"})
+
 
 def _should_check(tool_name: str) -> bool:
     name, short_name = normalize_tool_name(tool_name)
@@ -117,14 +123,25 @@ def _is_dangerous_rm(arguments: str) -> bool:
     )
 
 
-def _matches_dangerous_command(value: str) -> bool:
-    normalized = _normalize_command(value)
-    if not normalized:
-        return False
+def _is_dangerous_segment(segment: Segment) -> bool:
+    """Judge one command by its start, so text inside its quotes is not read as another."""
+    command = _normalize_command(segment.command)
+    rm = RM_SEGMENT_PATTERN.match(command)
+    if rm and _is_dangerous_rm(rm.group(1)):
+        return True
+    if any(pattern.match(command) for pattern in DANGEROUS_COMMAND_PATTERNS):
+        return True
+    return segment.program in PIPED_SHELLS and bool(DOWNLOAD_PATTERN.search(segment.upstream))
 
+
+def _matches_dangerous_command(value: str) -> bool:
+    line = read_command(value)
+    normalized = _normalize_command(line.visible)
     if any(_is_dangerous_rm(match.group(1)) for match in RM_SEGMENT_PATTERN.finditer(normalized)):
         return True
-    return any(pattern.search(normalized) for pattern in DANGEROUS_COMMAND_PATTERNS)
+    if any(pattern.search(normalized) for pattern in DANGEROUS_COMMAND_PATTERNS):
+        return True
+    return any(_is_dangerous_segment(segment) for segment in line.segments)
 
 
 def _is_blocked_command(value: str) -> bool:

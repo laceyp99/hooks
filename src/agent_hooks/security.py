@@ -5,7 +5,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from fnmatch import fnmatchcase
 from pathlib import PurePath
 from typing import Any
@@ -13,12 +13,15 @@ from typing import Any
 from agent_hooks.common import (
     COMMAND_FIELD_NAMES,
     FILE_TARGET_FIELD_NAMES,
+    Segment,
     first_matching_string,
     iter_command_strings,
     iter_field_strings,
     iter_string_tokens,
     load_stdin_payload,
+    normalize_program,
     normalize_tool_name,
+    read_command,
 )
 
 PROTECTED_ENV_EXACT_NAMES = {
@@ -220,6 +223,49 @@ PROTECTED_GIT_MUTATION_PATTERNS = (
     re.compile(r"(^|[;&|\r\n])\s*(?:echo|printf|type|cat)\b.*(?:>{1,2}|>>)", re.IGNORECASE),
     re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?(?:mv|cp|tee|tee-object)\b", re.IGNORECASE),
 )
+
+# A listing turned into text and saved. Text cannot carry a path to the last command, so a ``.git``
+# named by the listing is only being looked for. This is the one line the patterns above excuse.
+SAVED_LISTING_RE = re.compile(
+    r"""\s*(?:Get-ChildItem|gci)\s[^|;&<>(){}`\n]*
+        (?:\|\s*(?:Select-Object|Sort-Object)\s[^|;&<>(){}`\n]*)*
+        \|\s*ConvertTo-(?:Json|Csv)\b[^|;&<>(){}`\n]*
+        \|\s*(?:Set-Content|Add-Content|Out-File)\s(?P<destination>[^|;&<>(){}`\n]*)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# These write somewhere only when redirected.
+REDIRECTED_WRITE_RE = re.compile(r"(?:echo|printf|type|cat)\b", re.IGNORECASE)
+
+# These take the files to change from the pipeline, as in ``Get-ChildItem .git | Remove-Item``.
+# ``Set-Content`` takes content from it, unless ``-Value`` already gives the content.
+PIPED_PATH_MUTATION_RE = re.compile(
+    r"(?:rm|del|(?:Remove|Move|Rename|Copy)-Item|(?:Set|Add)-Content\b.*\s-Value)\b", re.IGNORECASE
+)
+
+# Commands that can name a ``.git`` path without giving a nested command a way to reach it, as in
+# ``if [ -d .git ]; then rm -rf build; fi``. Anything else, such as ``for f in .git/*``, might.
+GIT_PATH_READER_RE = re.compile(
+    r"""\s*(?:
+        (?:if|elif|while|until|then|else|do|sudo|!|-not)(?=[\s(])\s*
+        | \(\s*
+        | \$\w+\s*=\s*(?=\(?\s*test-path\s)  # holds only true or false
+    )*(?:
+        \[\[? | test | test-path | join-path | ls | dir | gci | get-childitem | get-item | stat | file | tree | du
+        | cat | gc | get-content | head | tail | less | wc | sort | sort-object
+        | rg | grep | select-string | sls | echo | printf | write-output | write-host | git
+        | convertto-json | select-object | measure-object | out-null | out-string
+        # These store what is piped to them. Their own target is judged separately.
+        | set-content | add-content | out-file | tee | tee-object
+    )(?=\s|$)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# The end of a block or subexpression, which would otherwise stick to a name, as in ``.git)``. The
+# one in ``${name}.git`` is part of a longer name and stays.
+CLOSING_BRACKETS_RE = re.compile(r"[)}]+(?=[\s\"';&|<>)}]|$)")
+# A block without nested ones. ``${x}`` and ``@{ }`` are not blocks.
+BLOCK_RE = re.compile(r"(?<![$@])\{[^{}]*\}")
 
 
 # Content-search tools. They return file contents, so a search aimed at a protected file reads
@@ -694,18 +740,6 @@ def _find_protected_git_path(value: Any, cwd: str | None = None, tool_name: str 
     return None
 
 
-def _normalize_program_token(token: str) -> str:
-    stripped = token.strip("\"'")
-    if not stripped:
-        return ""
-
-    name = PurePath(stripped.replace("\\", "/")).name.lower()
-    if name.endswith(".exe"):
-        name = name[: -len(".exe")]
-
-    return name
-
-
 def _segment_words(segment: str) -> list[str]:
     """Return a segment's words with leading ``VAR=value`` assignments and ``sudo`` dropped.
 
@@ -717,7 +751,7 @@ def _segment_words(segment: str) -> list[str]:
         if not words and ENV_ASSIGNMENT_RE.match(token):
             continue
 
-        normalized = _normalize_program_token(token)
+        normalized = normalize_program(token)
         if not words and normalized == "sudo":
             continue
 
@@ -729,13 +763,7 @@ def _segment_words(segment: str) -> list[str]:
     return words
 
 
-def _segment_program(segment: str) -> str:
-    """Return the program a shell segment runs, lowercased and stripped of path and suffix."""
-    words = _segment_words(segment)
-    return _normalize_program_token(words[0]) if words else ""
-
-
-def _git_subcommand(words: list[str]) -> str:
+def _git_subcommand(words: Sequence[str]) -> str:
     """Return the subcommand in ``git [global options] <subcommand> ...``.
 
     Global options have to be stepped over, and the ones taking a separate value take the word
@@ -745,7 +773,7 @@ def _git_subcommand(words: list[str]) -> str:
     while index < len(words):
         word = words[index]
         if not word.startswith("-"):
-            return _normalize_program_token(word)
+            return normalize_program(word)
 
         takes_value = word in GIT_VALUE_FLAGS
         index += 2 if takes_value else 1
@@ -753,12 +781,11 @@ def _git_subcommand(words: list[str]) -> str:
     return ""
 
 
-def _segment_accesses_files(segment: str) -> bool:
-    words = _segment_words(segment)
+def _accesses_files(words: Sequence[str]) -> bool:
     if not words:
         return False
 
-    program = _normalize_program_token(words[0])
+    program = normalize_program(words[0])
     if not program:
         return False
 
@@ -773,6 +800,17 @@ def _segment_accesses_files(segment: str) -> bool:
     return program in ENV_ACCESS_COMMANDS
 
 
+def _iter_commands(command: str) -> Iterator[tuple[str, Sequence[str], Sequence[str]]]:
+    """Yield the text, words, and redirect targets of each command, nested ones included."""
+    line = read_command(command)
+    for piece in COMMAND_SEGMENT_RE.split(line.visible):
+        targets = [target.strip("\"'") for target in REDIRECT_TARGET_RE.findall(piece)]
+        yield piece, _segment_words(piece), targets
+    for segment in line.segments:
+        text = CLOSING_BRACKETS_RE.sub(" ", segment.text)
+        yield text, segment.words, segment.redirect_targets
+
+
 def _find_env_access_in_command(command: str) -> str | None:
     """Return the protected name this command line actually touches.
 
@@ -780,19 +818,16 @@ def _find_env_access_in_command(command: str) -> str | None:
     segment only touches its redirect targets, so ``echo ".env" >> .gitignore`` is an ordinary
     append and ``echo x >> .env`` is not.
     """
-    for segment in COMMAND_SEGMENT_RE.split(command):
-        if not segment.strip():
-            continue
-
-        if _segment_accesses_files(segment):
+    for text, words, redirect_targets in _iter_commands(command):
+        if _accesses_files(words):
             # Report the token, not the whole segment, so the deny reason names the file.
-            for token in iter_string_tokens(segment):
+            for token in iter_string_tokens(text):
                 if _matches_env_path(token):
                     return token
             continue
 
-        for target in REDIRECT_TARGET_RE.findall(segment):
-            match = first_matching_string(target.strip("\"'"), _matches_env_path)
+        for target in redirect_targets:
+            match = first_matching_string(target, _matches_env_path)
             if match:
                 return match
 
@@ -823,15 +858,67 @@ def _find_env_path_in_shell_payload(value: Any, cwd: str | None = None) -> str |
     return None
 
 
+def _names_git_path(text: str) -> bool:
+    return first_matching_string(text, _matches_protected_git_path) is not None
+
+
 def _matches_protected_git_mutation_command(value: str) -> bool:
-    normalized = value.strip().replace("\\", "/")
-    if not normalized:
+    """Return True when a line both names a ``.git`` path and writes, unless they are unrelated."""
+    if ".git" not in value.lower():
         return False
 
-    if not first_matching_string(normalized, _matches_protected_git_path):
-        return False
+    line = read_command(value)
+    normalized = line.visible.strip().replace("\\", "/")
+    if _names_git_path(normalized) and any(
+        pattern.search(normalized) for pattern in PROTECTED_GIT_MUTATION_PATTERNS
+    ):
+        listing = SAVED_LISTING_RE.fullmatch(normalized)
+        if not listing or _names_git_path(listing["destination"]):
+            return True
+    return _nested_command_mutates_git(line.segments)
 
-    return any(pattern.search(normalized) for pattern in PROTECTED_GIT_MUTATION_PATTERNS)
+
+def _nested_text_names_git_path(text: str) -> bool:
+    return _names_git_path(CLOSING_BRACKETS_RE.sub(" ", text))
+
+
+def _without_blocks(text: str) -> str:
+    for _ in range(10):  # deeper blocks than this are kept, which can only deny more
+        text, count = BLOCK_RE.subn(" ", text)
+        if not count:
+            break
+    return text
+
+
+def _may_lead_to_git_path(segment: Segment) -> bool:
+    if GIT_PATH_READER_RE.match(segment.text):
+        return False
+    # Commands inside ``{ }`` are segments of their own and judged as such.
+    return _nested_text_names_git_path(
+        _without_blocks(segment.text)
+    ) or _nested_text_names_git_path(segment.upstream)
+
+
+def _nested_command_mutates_git(segments: Sequence[Segment]) -> bool:
+    """Return True when a command at any depth writes to a ``.git`` path, or may be led to one."""
+    writes = False
+    for segment in segments:
+        if any(_nested_text_names_git_path(target) for target in segment.redirect_targets):
+            return True
+        if not any(pattern.match(segment.command) for pattern in PROTECTED_GIT_MUTATION_PATTERNS):
+            continue
+        if REDIRECTED_WRITE_RE.match(segment.command) and not segment.redirect_targets:
+            continue
+        writes = True
+        redirected = REDIRECTED_WRITE_RE.match(segment.command)
+        if not redirected and _nested_text_names_git_path(segment.command):
+            return True
+        if PIPED_PATH_MUTATION_RE.match(segment.command) and _nested_text_names_git_path(
+            segment.upstream
+        ):
+            return True
+
+    return writes and any(_may_lead_to_git_path(segment) for segment in segments)
 
 
 def _find_protected_git_mutation_command(value: Any) -> str | None:
