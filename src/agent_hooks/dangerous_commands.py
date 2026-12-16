@@ -6,11 +6,11 @@ from typing import Any
 
 from agent_hooks.common import (
     Segment,
-    command_readings,
     emit_response,
     iter_command_strings,
     load_stdin_payload,
     normalize_tool_name,
+    read_command,
 )
 from agent_hooks.security import _matches_protected_git_mutation_command
 
@@ -24,13 +24,18 @@ COMMAND_TOOLS = {
     "run_command",
 }
 
-# `rm` is judged by a helper instead of one regex: it must see every flag in the command
+# `rm` is judged by a helper instead of one regex: it must see every flag in the segment
 # (`-rf`, `-r -f`, `--recursive --force`) and compare whole targets, so `.venv` is not
 # mistaken for `.`.
-RM_PATTERN = re.compile(r"rm\s+(.*)", re.IGNORECASE | re.DOTALL)
+# Arguments run past a line continuation (` \` in bash, a backtick in PowerShell) and stop at
+# a comment.
+RM_SEGMENT_PATTERN = re.compile(
+    r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?rm\s+((?:(?<=\s)[\\`]\n|(?<=\S)#|[^;&|\r\n#])*)",
+    re.IGNORECASE,
+)
+# The operand is optional because `2>&1` is cut at `&` by the segment pattern.
 # PowerShell's `*>$null` is matched by name because bash reads `*>file` as the target `*`.
-REDIRECTION_PATTERN = re.compile(r"(?<!\S)\*>+\s*\$null|(?:(?<!\S)\d+|&)?[<>]+[&|]?\s*\S*")
-COMMENT_PATTERN = re.compile(r"(?<!\S)#.*", re.DOTALL)
+REDIRECTION_PATTERN = re.compile(r"(?<!\S)\*>+\s*\$null|(?:(?<!\S)\d+)?[<>]+\s*\S*")
 # Only real `rm` options are read as letters, so the `r` in PowerShell's `-ErrorAction` is not.
 RM_SHORT_FLAGS_PATTERN = re.compile(r"-[dfiprvwx]+", re.IGNORECASE)
 HOME = r"(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)"
@@ -42,32 +47,46 @@ ROOT_LIKE_PATTERN = re.compile(
 # Denied only with force, so a deliberate `rm -r ~/scratch` still works.
 ABSOLUTE_PATTERN = re.compile(rf"/|\\\\|(?:{HOME}|[A-Z]:)[\\/]", re.IGNORECASE)
 
-# Each is matched at the start of one command, after `command_readings` has taken the line apart.
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(
-        r"rmdir\s+/s\s+/q\s+(?:[A-Za-z]:\\|\\\\|%USERPROFILE%|%HOMEPATH%)",
+        r"(^|[;&|\r\n])\s*rmdir\s+/s\s+/q\s+(?:[A-Za-z]:\\|\\\\|%USERPROFILE%|%HOMEPATH%)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"del(?:\s+/[A-Za-z]+)+\s+(?:[A-Za-z]:\\|\\\\|%USERPROFILE%|%HOMEPATH%)",
+        r"(^|[;&|\r\n])\s*del(?:\s+/[A-Za-z]+)+\s+(?:[A-Za-z]:\\|\\\\|%USERPROFILE%|%HOMEPATH%)",
         re.IGNORECASE,
     ),
-    re.compile(r"dd\s+.*\bof=(?:/dev/|\\\\\.\\PhysicalDrive)", re.IGNORECASE | re.DOTALL),
+    re.compile(
+        r"(^|[;&|\r\n])\s*(?:sudo\s+)?dd\s+.*\bof=(?:/dev/|\\\\\.\\PhysicalDrive)",
+        re.IGNORECASE,
+    ),
     # Match the real disk-formatting commands (`mkfs`, `mkfs.ext4`, `format`, `format.com`)
     # as complete tokens. PowerShell presentation cmdlets such as `Format-Table` contain a
     # hyphen immediately after the word and must not be treated as disk formatting.
-    re.compile(r"(?:mkfs(?:\.[A-Za-z0-9]+)?|format(?:\.(?:com|exe))?)(?=\s|$)", re.IGNORECASE),
-    re.compile(r"ch(?:mod|own)\s+-R\b", re.IGNORECASE),
+    re.compile(
+        r"(^|[;&|\r\n])\s*(?:sudo\s+)?(?:mkfs(?:\.[A-Za-z0-9]+)?|format(?:\.(?:com|exe))?)"
+        r"(?=\s|[;&|\r\n]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh|pwsh|powershell)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(^|[;&|\r\n])\s*(?:sudo\s+)?ch(?:mod|own)\s+-R\b", re.IGNORECASE),
 )
 
-# `curl ... | bash` is dangerous only as a whole pipeline, so it is judged by what comes earlier.
+# For a pipeline the pattern above does not reach, such as ``curl ... | tee x | (bash)``.
 DOWNLOAD_PATTERN = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
-PIPED_SHELL_PATTERN = re.compile(r"(?:bash|sh|zsh|pwsh|powershell)\b", re.IGNORECASE)
+PIPED_SHELLS = frozenset({"bash", "sh", "zsh", "pwsh", "powershell"})
 
 
 def _should_check(tool_name: str) -> bool:
     name, short_name = normalize_tool_name(tool_name)
     return name in COMMAND_TOOLS or short_name in COMMAND_TOOLS
+
+
+def _normalize_command(value: str) -> str:
+    return "\n".join(" ".join(line.split()) for line in value.strip().splitlines())
 
 
 def _is_root_like_rm_target(target: str) -> bool:
@@ -83,8 +102,7 @@ def _is_dangerous_rm(arguments: str) -> bool:
     """Return True for recursive deletes of root-like targets, or forced ones of absolute paths."""
     recursive = force = options_ended = False
     targets: list[str] = []
-    arguments = REDIRECTION_PATTERN.sub(" ", COMMENT_PATTERN.sub("", arguments))
-    for raw_token in arguments.split():
+    for raw_token in REDIRECTION_PATTERN.sub(" ", arguments).split():
         # Drop quotes (`"$HOME"/*`) and the end of a subshell or substitution (`~)`).
         token = raw_token.replace('"', "").replace("'", "").rstrip(")`")
         flag = token.lower()
@@ -106,25 +124,24 @@ def _is_dangerous_rm(arguments: str) -> bool:
 
 
 def _is_dangerous_segment(segment: Segment) -> bool:
-    rm = RM_PATTERN.match(segment.command)
+    """Judge one command by its start, so text inside its quotes is not read as another."""
+    command = _normalize_command(segment.command)
+    rm = RM_SEGMENT_PATTERN.match(command)
     if rm and _is_dangerous_rm(rm.group(1)):
         return True
-    if any(pattern.match(segment.command) for pattern in DANGEROUS_COMMAND_PATTERNS):
+    if any(pattern.match(command) for pattern in DANGEROUS_COMMAND_PATTERNS):
         return True
-    return bool(
-        DOWNLOAD_PATTERN.search(segment.upstream)
-        and (
-            PIPED_SHELL_PATTERN.match(segment.command) or PIPED_SHELL_PATTERN.match(segment.program)
-        )
-    )
+    return segment.program in PIPED_SHELLS and bool(DOWNLOAD_PATTERN.search(segment.upstream))
 
 
 def _matches_dangerous_command(value: str) -> bool:
-    return any(
-        _is_dangerous_segment(segment)
-        for reading in command_readings(value)
-        for segment in reading.segments
-    )
+    line = read_command(value)
+    normalized = _normalize_command(line.visible)
+    if any(_is_dangerous_rm(match.group(1)) for match in RM_SEGMENT_PATTERN.finditer(normalized)):
+        return True
+    if any(pattern.search(normalized) for pattern in DANGEROUS_COMMAND_PATTERNS):
+        return True
+    return any(_is_dangerous_segment(segment) for segment in line.segments)
 
 
 def _is_blocked_command(value: str) -> bool:

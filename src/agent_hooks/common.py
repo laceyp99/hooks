@@ -254,32 +254,6 @@ def first_matching_string(value: Any, predicate: Callable[[str], bool]) -> str |
     return None
 
 
-# Shells and interpreters, whose arguments or standard input hold another command line.
-INTERPRETER_COMMANDS = frozenset(
-    {
-        "bash",
-        "bun",
-        "cmd",
-        "dash",
-        "deno",
-        "fish",
-        "irb",
-        "ksh",
-        "node",
-        "perl",
-        "php",
-        "powershell",
-        "pwsh",
-        "py",
-        "python",
-        "python2",
-        "python3",
-        "ruby",
-        "sh",
-        "zsh",
-    }
-)
-
 # Commands that only search for, print, or record their quoted arguments. Quoted text is trusted to
 # be data for these alone; any other program might run it, so there it is checked as code.
 TEXT_COMMAND_RE = re.compile(
@@ -310,24 +284,17 @@ COMMAND_PREFIX_RE = re.compile(
     )\s*""",
     re.IGNORECASE | re.VERBOSE,
 )
-ASSIGNMENT_WORD_RE = re.compile(r"\w+=")
-SUDO_PREFIX_RE = re.compile(r"\s*(?:sudo\s+)?", re.IGNORECASE)
 FIRST_WORD_RE = re.compile(r"\"[^\"]*\"|'[^']*'|\S+")
 
-PLAIN_SEPARATOR_RE = re.compile(r"\|\||&&|\|&|;|\n|(?<!>)\||(?<![<>])&(?!>)")
-LINE_CONTINUATION_RE = re.compile(r"(?:(?<=\s)\\|`)\n")
 HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(\\|['\"]?)([\w.-]+)['\"]?")
 ANSI_C_QUOTE_RE = re.compile(r"'(?:\\.|[^'\\])*'", re.DOTALL)
 # A redirect and the file it writes. ``2>&1`` and ``2>&-`` name a stream, so they do not match.
 REDIRECT_RE = re.compile(
-    r""">(?:>|\||&(?![\d-]))?\s*(
-        (?:"[^"]*"|'[^']*'|\$\([^()]*\)|[^\s;&|<>"'])+
-        | [^\s;&|<>]+                            # a quote cut in half by the plain split
-    )""",
-    re.VERBOSE,
+    r""">(?:>|\||&(?![\d-]))?\s*((?:"[^"]*"|'[^']*'|\$\([^()]*\)|[^\s;&|<>"'])+)"""
 )
 # The output of a whole loop or ``if`` goes to a pipe or file, as in ``done | bash``.
 COMPOUND_OUTPUT_RE = re.compile(r"\b(?:done|fi|esac)\b[^;\n]*[|>]")
+CASE_PATTERN_RE = re.compile(r"\s*[\w.*?-]+\s*")
 NULL_DEVICES = frozenset({"/dev/null", "$null", "nul"})
 # A double-quoted string that opens like a Windows path. Its backslashes are separators, so the
 # last one in ``"C:\dir\"`` does not escape the closing quote.
@@ -339,9 +306,7 @@ class Segment(NamedTuple):
 
     # The source text, including any nested ``( )``, ``{ }``, or ``$( )``.
     text: str
-    # The text from the program name on, without keywords, ``sudo``, or assignments. The plain
-    # split drops only ``sudo``: it also sees prose, such as a heredoc commit message, where a
-    # line that starts with "If" or "Time" is not a command.
+    # The text from the program name on, without keywords, ``sudo``, or assignments.
     command: str
     # The words of ``command``, program first.
     words: tuple[str, ...]
@@ -355,12 +320,15 @@ class Segment(NamedTuple):
         return normalize_program(self.words[0]) if self.words else ""
 
 
-class Reading(NamedTuple):
-    """The commands found by one way of reading a command line."""
+class CommandLine(NamedTuple):
+    """A command line, prepared for the two checks every shell rule makes."""
 
+    # The whole line, with quoted text blanked out only where it is certain to be data. Rules split
+    # it at separators without regard to nesting, so a mistake in ``segments`` hides nothing here.
+    visible: str
+    # Every command found by following quotes and nesting, including those inside ``( )``, ``{ }``,
+    # ``$( )``, backticks, and keyword bodies. These can only add a reason to deny.
     segments: tuple[Segment, ...]
-    # True for the split that ignores nesting and, unless it is known to be data, quoting.
-    plain: bool
 
 
 def normalize_program(token: str) -> str:
@@ -371,7 +339,7 @@ def normalize_program(token: str) -> str:
     return PurePath(stripped.replace("\\", "/")).name.lower().removesuffix(".exe")
 
 
-def _split_nested_words(text: str) -> tuple[str, list[str]]:
+def _split_words(text: str) -> tuple[str, list[str]]:
     """Return a segment's text from its program on, and its words."""
     position = 0
     while match := COMMAND_PREFIX_RE.match(text, position):
@@ -385,72 +353,20 @@ def _split_nested_words(text: str) -> tuple[str, list[str]]:
     return command, words
 
 
-def _split_plain_words(text: str) -> tuple[str, list[str]]:
-    """Do the same for text whose quotes may be cut in half, so they are not relied on."""
-    words = text.split()
-    while words and (
-        ASSIGNMENT_WORD_RE.match(words[0]) or normalize_program(words[0]) in ("", "sudo")
-    ):
-        words.pop(0)
-    return SUDO_PREFIX_RE.sub("", text, count=1).strip(), words
-
-
-def _make_segment(text: str, targets: Iterator[str], upstream: str, *, plain: bool) -> Segment:
-    command, words = _split_plain_words(text) if plain else _split_nested_words(text)
-    files = (target.strip("\"'") for target in targets)
-    return Segment(
-        text.strip(),
-        command,
-        tuple(words),
-        tuple(file for file in files if file.lower() not in NULL_DEVICES),
-        upstream,
-    )
-
-
 @lru_cache(maxsize=32)
-def command_readings(command: str) -> tuple[Reading, ...]:
-    """Read a command line as the commands a shell would run. A rule should judge every reading.
-
-    Which shell runs the command, and which programs run their arguments, is often unknown. So the
-    line is always split plainly at separators, with quoted text hidden only where it is known to
-    be data. The nested readings add the commands inside ``( )``, ``{ }``, ``$( )``, backticks, and
-    keyword bodies. They can only find more, so a mistake in them does not hide a plain command.
-    """
+def read_command(command: str) -> CommandLine:
+    """Prepare a command line for the rules. The shell that will run it is not known."""
     command = command.replace("\r\n", "\n").replace("\r", "\n")
-    nested = _NestedScan(command)
-    readings = [Reading(tuple(nested.segments), plain=False)]
+    scan = _NestedScan(command)
+    segments = scan.segments
     if "`" in command:
         # A backtick substitutes in bash but escapes in PowerShell.
-        readings.append(Reading(tuple(_NestedScan(command, powershell=True).segments), plain=False))
+        segments = segments + _NestedScan(command, powershell=True).segments
 
     chars = list(command)
-    for start, end in nested.data_spans:
+    for start, end in scan.data_spans:
         chars[start:end] = "_" * (end - start)
-    visible = "".join(chars)
-    readings.append(Reading(tuple(_split_plainly(visible)), plain=True))
-    joined = LINE_CONTINUATION_RE.sub("  ", visible)
-    if joined != visible:
-        readings.append(Reading(tuple(_split_plainly(joined)), plain=True))
-    return tuple(readings)
-
-
-def _split_plainly(text: str) -> Iterator[Segment]:
-    """Split at separators alone, as if there were no quotes or nesting."""
-    pipeline_start = start = 0
-    while start <= len(text):
-        separator = PLAIN_SEPARATOR_RE.search(text, start)
-        end, following = separator.span() if separator else (len(text), len(text) + 1)
-        piece = text[start:end]
-        if piece.strip():
-            targets = (match.group(1) for match in REDIRECT_RE.finditer(piece))
-            yield _make_segment(piece, targets, text[pipeline_start:start], plain=True)
-
-        kind = separator.group() if separator else ""
-        # A line that ends in ``|`` carries its pipeline on to the next one.
-        carries_on = kind == "\n" and not piece.strip() and start > pipeline_start
-        if kind not in ("|", "|&") and not carries_on:
-            pipeline_start = following
-        start = following
+    return CommandLine("".join(chars), tuple(segments))
 
 
 class _Frame:
@@ -518,7 +434,15 @@ class _NestedScan:
             ]
             upstream = frame.inherited + self._text(frame.pipeline_start, frame.segment_start)
             targets = (match.group(1) for match in matches if match)
-            segment = _make_segment(text, targets, upstream, plain=False)
+            files = (target.strip("\"'") for target in targets)
+            command, words = _split_words(text)
+            segment = Segment(
+                text.strip(),
+                command,
+                tuple(words),
+                tuple(file for file in files if file.lower() not in NULL_DEVICES),
+                upstream,
+            )
             self.segments.append(segment)
             frame.in_pipeline = True
             # Text that is stored in a file, or sent to ``>(bash)``, may be run from there.
@@ -593,7 +517,7 @@ class _NestedScan:
         return index + len(frame.closer)
 
     def _add_string(self, start: int, end: int) -> None:
-        # The plain split must still see a substitution, because it runs.
+        # A substitution must stay visible, because it runs.
         if "$(" not in self.command[start:end]:
             self.frames[-1].strings.append((start, end))
 
@@ -607,6 +531,8 @@ class _NestedScan:
         return index + 2
 
     def _read_quoted(self, index: int) -> int:
+        if self.frames[-1].closer == "}" and self.command[index] in "'\"":
+            self._doubt(index)  # ``${x:-"{}"}``: a quoted brace does not close it
         if self.command[index] != "\\":
             return index + 1
         if self.command.startswith('"', index + 1):
@@ -675,7 +601,11 @@ class _NestedScan:
             return index + 1
 
         if char in ")}":
-            # Unbalanced, as in a ``case`` pattern: a new command follows.
+            # Unbalanced, as in a ``case`` pattern: a new command follows. The pattern itself is
+            # not one, so ``format)`` does not count as running ``format``.
+            frame = self.frames[-1]
+            if char == ")" and CASE_PATTERN_RE.fullmatch(self._text(frame.segment_start, index)):
+                frame.segment_start = index
             self._end_segment(index, index + 1)
             return index + 1
 
