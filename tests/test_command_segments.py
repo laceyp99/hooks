@@ -49,6 +49,9 @@ def _is_denied(command: str) -> bool:
         "diff <(cat .env) other",
         # A name in a nested expression is still an argument of the outer command.
         "Get-Content (Join-Path . '.env')",
+        # A closing bracket right after the name is not part of it.
+        "Get-Content (Join-Path . .env)",
+        "if ($true) {Get-Content .env}",
         # The outer command carries on after a nested one.
         "rm -rf $(cat list) /",
         "rm -Recurse -Force (Join-Path a b) C:\\x",
@@ -246,6 +249,10 @@ def test_a_download_piped_to_a_shell_is_judged_as_a_pipeline(command: str) -> No
         "[ -d .git ] && HOOKS=.git/hooks && cp pre-commit $HOOKS/pre-commit",
         "Get-Item .git/config | Set-Content -Value ''",
         "if ($true) { Get-Item .git/config | Set-Content -Value '' }",
+        "if (Test-Path .git) {Remove-Item -Recurse -Force .git}",
+        "(cd sub && cp -r ../x .git)",
+        'for d in $(find . -name .git); do rm -rf "$d"; done',
+        '$p = "{0}/.git/config" -f $r; if ($a) { Set-Content $p x }',
         "Get-ChildItem .git | ConvertTo-Json | Set-Content .git/list.json",
         "Get-ChildItem .git | ConvertTo-Json | Set-Content out.json; rm -rf .git/hooks",
         # Quoted code handed to a program that runs it.
@@ -266,6 +273,11 @@ def test_writes_are_judged_by_the_command_that_writes(command: str) -> None:
         "if [ -d .git ]; then rm -rf build; fi",
         "if (Test-Path .git) { Remove-Item build -Recurse }",
         "if (-not (Test-Path .git)) { New-Item build }",
+        "if (Test-Path (Join-Path $repo '.git')) { Remove-Item \"$repo/build\" -Recurse }",
+        "$isRepo = Test-Path .git; if ($isRepo) { Remove-Item build -Recurse }",
+        'foreach ($r in $repos) { if (Test-Path "$r/.git") { Remove-Item "$r/build" -Recurse } }',
+        "clean() { if [ -d .git ]; then rm -rf build; fi; }; clean",
+        'if ($a) { Remove-Item "${name}.git" -Recurse }',
         "cd .git && ls 2>&1 >/dev/null",
         "cd .git && ls > $null",
         "git commit -m 'explain .git' && rm -rf build",
